@@ -1,0 +1,39 @@
+namespace dive
+
+test "MCP initialization preserves escaped ids and ignores notifications" {
+    let reply = mcp_handle(r#"{"jsonrpc":"2.0","method":"initialize","id":"x\"\ny","params":{"protocolVersion":"2024-11-05"}}"#)
+    assert !reply.contains("\n")
+    let message = std.json.Value.parse(reply)?
+    assert mcp_field(message, "id") == "x\"\ny"
+    assert mcp_field(message.get("result")?, "protocolVersion") == "2024-11-05"
+    assert mcp_handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == ""
+    assert mcp_handle(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"desktop_act"}}"#) == ""
+}
+
+test "MCP discovery and calls never claim desktop access" {
+    let reply = mcp_handle(r#"{"jsonrpc":"2.0","method":"tools/list","id":0}"#)
+    let message = std.json.Value.parse(reply)?
+    assert message.get("id")?.as_i64() == .Some(0)
+    let tools = message.get("result")?.get("tools")?
+    assert tools.len() == 5
+    let names: Vec<str> = ["desktop_observe", "desktop_act", "desktop_status", "desktop_stop", "desktop_lens"]
+    for i in 0..tools.len() {
+        let tool = tools.at(i)?
+        let name = mcp_field(tool, "name")
+        assert name == names[i]
+        assert mcp_field(tool.get("inputSchema")?, "type") == "object"
+        let call = mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{}}}")
+        let result = std.json.Value.parse(call)?.get("result")?
+        assert result.get("isError")?.as_bool() == .Some(name != "desktop_status")
+        assert mcp_field(result.get("content")?.at(0)?, "text").contains("unavailable")
+    }
+}
+
+test "MCP errors distinguish malformed requests, methods and tool parameters" {
+    assert mcp_handle("{").contains("-32700")
+    assert mcp_handle("[]").contains("-32600")
+    assert mcp_handle(r#"{"jsonrpc":"2.0","method":"ping","id":false}"#).contains("-32600")
+    assert mcp_handle(r#"{"jsonrpc":"2.0","method":"unknown","id":1}"#).contains("-32601")
+    assert mcp_handle(r#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"unknown"}}"#).contains("-32602")
+    assert mcp_handle(r#"{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"desktop_act","arguments":[]}}"#).contains("-32602")
+}

@@ -1,0 +1,77 @@
+namespace dive
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    pub task: str
+    pub success: bool
+}
+
+priv fn history_public(task: str, private_values: Vec<str>) -> bool {
+    if task.is_empty() || task.len() > 4096 || task.trim() != task { return false }
+    for b in std.bytes.of_str(task) {
+        if b < 32 || b == 127 { return false }
+    }
+    let lower = std.text.lower(task)
+    for value in private_values {
+        if !value.is_empty() && lower.contains(std.text.lower(value)) { return false }
+    }
+    for marker in ["password", "passwd", "secret", "token", "credential", "api_key", "api-key", "api key", "apikey", "cookie", "bearer ", "authorization", "private key", "session=", "value=", "@"] {
+        if lower.contains(marker) { return false }
+    }
+    for word in lower.split(" ") {
+        if word is "fill" | "type" | "upload" | "login" | "paste" { return false }
+        if word.contains("://") && (word.contains("?") || word.contains("#")) { return false }
+    }
+    true
+}
+
+priv fn history_load(path: str, private_values: Vec<str>) -> Option<Vec<HistoryEntry>> needs { std.sys.Host } {
+    if !std.path.is_abs(path) { return .None }
+    let entries: Vec<HistoryEntry> = []
+    let exists = std.sys.Fs.exists(path) ?? return .None
+    if !exists { return .Some(move entries) }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) ?? return .None
+    let bytes = data.view_of()
+    let end = bytes.len()
+    while end > 0 && entries.len() < 200 {
+        let start = end
+        while start > 0 && bytes[start - 1] != '\n' { start -= 1 }
+        let line = bytes[start..end]
+        end = if start == 0 { 0 } else { start - 1 }
+        if line.is_empty() || line.len() > 16384 { continue }
+        let entry = std.json.decode_bytes<HistoryEntry>(line) ?? continue
+        if history_public(entry.task, private_values) { entries.push(move entry) }
+    }
+    .Some(move entries)
+}
+
+pub fn history_save(path: str, task: str, success: bool, private_values: Vec<str>) -> bool needs { std.sys.Host } {
+    if !history_public(task, private_values) { return false }
+    let entries = history_load(path, private_values) ?? return false
+    let output = std.bytes.Bytes.new()
+    let count = std.num.min(entries.len(), 199)
+    while count > 0 {
+        count -= 1
+        output.push_str(std.json.encode<HistoryEntry>(entries[count]))
+        output.push_byte('\n')
+    }
+    output.push_str(std.json.encode<HistoryEntry>(HistoryEntry { task: task.clone(), success: success }))
+    output.push_byte('\n')
+    let file = std.sys.AtomicFile.create(path, 384) ?? return false
+    if (try file.write_all(output.view_of())).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move file)).is_ok()
+}
+
+pub fn history_search(path: str, query: str) -> Vec<HistoryEntry> needs { std.sys.Host } {
+    let entries = history_load(path, []) ?? return []
+    let needle = std.text.lower(query.trim())
+    entries.filter { entry => std.text.lower(entry.task).contains(needle) }
+}
+
+pub fn history_recall(path: str, index: u64) -> Option<HistoryEntry> needs { std.sys.Host } {
+    let entries = history_load(path, []) ?? return .None
+    entries.get_cloned(index)
+}

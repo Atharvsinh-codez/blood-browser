@@ -1,0 +1,45 @@
+namespace dive
+
+priv fn privacy_matches(text: str, rules: Vec<str>) -> bool {
+    for rule in rules {
+        let pattern = rule.trim()
+        if !pattern.is_empty() && text.contains(std.text.lower(pattern)) { return true }
+    }
+    false
+}
+
+pub fn privacy_excluded(title: str, window_class: str, blocked_titles: Vec<str>, blocked_classes: Vec<str>) -> bool {
+    let name = std.text.lower(title.trim())
+    let app = std.text.lower(window_class.trim())
+    if name.is_empty() && app.is_empty() { return true }
+    if privacy_matches(name, blocked_titles) || privacy_matches(app, blocked_classes) { return true }
+    for marker in ["1password", "bitwarden", "keepass", "lastpass", "dashlane", "proton pass",
+                   "protonpass", "password manager", "keychain access", "pinentry", "credentialui",
+                   "incognito", "inprivate", "private browsing", "private window"] {
+        if name.contains(marker) || app.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn privacy_sensitive_name(text: str) -> bool {
+    let words = std.text.lower(text).replace("-", " ").replace("_", " ").replace(":", " ")
+    for word in words.split(" ") {
+        if word is "pwd" | "ssn" | "pin" | "otp" | "totp" | "2fa" | "mfa" { return true }
+    }
+    let key = words.replace(" ", "")
+    for marker in ["password", "passwd", "passphrase", "passcode", "securetext", "secureentry",
+                   "secret", "token", "apikey", "privatekey", "recoverycode", "recoveryphrase",
+                   "seedphrase", "onetime", "verificationcode", "securitycode", "authcode",
+                   "cardnumber", "creditcard", "ccnumber", "cccsc", "cvv", "cvc", "socialsecurity"] {
+        if key.contains(marker) { return true }
+    }
+    key.starts_with("pincode") || key.ends_with("pin") || key.starts_with("otp") || key.ends_with("otp")
+}
+
+pub fn privacy_sensitive(role: str, label: str, protected_field: bool) -> bool {
+    protected_field || privacy_sensitive_name(role) || privacy_sensitive_name(label)
+}
+
+pub fn privacy_redact(role: str, label: str, value: str, protected_field: bool) -> str {
+    if privacy_sensitive(role, label, protected_field) { "[REDACTED]" } else { value.clone() }
+}

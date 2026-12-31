@@ -1,0 +1,57 @@
+namespace dive
+
+test "voice ring preserves chronological order across wraps and oversized writes" {
+    let ring = PcmRing.new(4)
+    assert ring.snapshot().is_empty()
+    ring.push([1, -2])
+    assert ring.snapshot() == [1, -2]
+    ring.push([3, 4, 5])
+    assert ring.snapshot() == [-2, 3, 4, 5]
+    ring.push([6, 7, 8, 9, 10, 11])
+    assert ring.snapshot() == [8, 9, 10, 11]
+    let disabled = PcmRing.new(0)
+    disabled.push([42])
+    assert disabled.snapshot().is_empty()
+}
+
+test "voice VAD uses mean squared amplitude and releases after quiet frames" {
+    let vad = EnergyVad { rms_threshold: 1000, release_frames: 2 }
+    assert !vad.speech([])
+    assert !vad.speech([1000, 0, 0, 0])
+    assert vad.speech([-1000, 1000])
+    assert vad.speech([0])
+    assert vad.speech([0])
+    assert !vad.speech([0])
+    assert vad.speech([-32768, 32767])
+}
+
+test "voice partial starts at three words and deduplicates extensions" {
+    let voice = VoiceSteering {}
+    assert voice.partial("open    the") is .Wait
+    let .Steer(command) = voice.partial("Open the\tInbox.") else { assert false; return }
+    assert command == "open the inbox"
+    assert voice.partial("open the inbox please") is .Wait
+    let .Correct(revision) = voice.partial("open the outbox") else { assert false; return }
+    assert revision == "open the outbox"
+}
+
+test "voice stop preempts steering and suppresses late partials until reset" {
+    let voice = VoiceSteering {}
+    assert voice.partial("STOP!") is .Stop
+    assert voice.partial("open the inbox") is .Wait
+    voice.reset()
+    assert voice.partial("open the inbox") is .Steer(_)
+    assert voice.partial("open the inbox stop") is .Stop
+    assert voice.partial("stop") is .Wait
+}
+
+test "voice spoken correction can replace a command with a short phrase" {
+    let voice = VoiceSteering {}
+    assert voice.partial("search for flights") is .Steer(_)
+    assert voice.partial("search for flights, actually") is .Wait
+    let .Correct(update) = voice.partial("search for flights, actually trains") else { assert false; return }
+    assert update == "trains"
+    assert voice.partial("No, trains!") is .Wait
+    let .Correct(next) = voice.partial("buses instead") else { assert false; return }
+    assert next == "buses"
+}

@@ -1,0 +1,60 @@
+namespace dive
+
+test "history saves JSON lines and recalls the newest first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tasks.jsonl")?
+        assert history_recall(path, 0).is_none()
+        assert history_save(path, "Find \"books\"", true, [])
+        assert history_save(path, "Find cafés", false, [])
+        let rows = history_search(path, "FIND")
+        assert rows.len() == 2
+        assert rows[0].task == "Find cafés" && !rows[0].success
+        assert rows[1].task == "Find \"books\"" && rows[1].success
+        let latest = history_recall(path, 0) ?? HistoryEntry { task: "", success: true }
+        assert latest.task == "Find cafés" && !latest.success
+        assert history_search(path, "books").len() == 1
+        assert history_recall(path, 2).is_none()
+        assert std.sys.Fs.read_text(path)?.lines().len() == 2
+    }
+}
+
+test "history keeps the newest 200 entries and skips invalid bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tasks.jsonl")?
+        let data = std.bytes.Bytes.new()
+        for i in 0..201 {
+            data.push_str("{\"task\":\"Find $i\",\"success\":true}\n")
+        }
+        data.push_byte(255)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move data))?
+        assert history_save(path, "Final", true, [])
+        let entries = history_search(path, "")
+        assert entries.len() == 200
+        assert entries[0].task == "Final" && entries[199].task == "Find 2"
+        assert std.sys.Fs.read_text(path)?.lines().len() == 200
+    }
+}
+
+test "history excludes private input and ignores corrupt rows independently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tasks.jsonl")?
+        assert !history_save("relative.jsonl", "Find books", true, [])
+        assert !history_save(path, "Find plum", true, ["PLUM"])
+        for task in [" leading", "fill email hello", "Password: xyz", "https://site/?q=xyz", "a\nb"] {
+            assert !history_save(path, task, true, [])
+        }
+        assert !std.sys.Fs.exists(path)?
+        std.sys.write_text(path, "bad\n{\"task\":\"Find books\",\"success\":true}\n{}\n{\"task\":\"token abc\",\"success\":false}\n{")?
+        assert history_search(path, "").len() == 1
+        assert history_save(path, "Find papers", true, [])
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("abc") && text.lines().len() == 2
+        assert history_search(path, "books").len() == 1
+    }
+}

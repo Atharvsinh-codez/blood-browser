@@ -1,0 +1,120 @@
+namespace dive
+
+@derive(Show, Eq, Copy)
+pub enum CaptureError { AbsolutePathRequired, NoDisplay, InvalidSize, UnsupportedVisual, ImageFailed }
+
+@repr(C) @derive(Copy)
+struct CaptureIterator { data: u64, remaining: i32, index: i32 }
+
+@repr(C) @derive(Copy)
+priv struct CaptureScreen {
+    root: u32, colormap: u32, white: u32, black: u32, events: u32,
+    width: u16, height: u16, width_mm: u16, height_mm: u16,
+    min_maps: u16, max_maps: u16, visual: u32,
+    backing: u8, save: u8, depth: u8, depth_count: u8
+}
+
+@repr(C) @derive(Copy)
+priv struct CaptureVisual {
+    id: u32, kind: u8, bits: u8, entries: u16,
+    red: u32, green: u32, blue: u32, padding: u32
+}
+
+pub extern service CaptureXcb {
+    fn capture_connect(display: u64, mut screen: i32) -> u64 = "xcb_connect"
+    fn capture_error(c: u64) -> i32 = "xcb_connection_has_error"
+    fn capture_disconnect(c: u64) = "xcb_disconnect"
+    fn capture_setup(c: u64) -> u64 = "xcb_get_setup"
+    fn capture_formats(setup: u64) -> CaptureIterator = "xcb_setup_pixmap_formats_iterator"
+    fn capture_roots(setup: u64) -> CaptureIterator = "xcb_setup_roots_iterator"
+    fn capture_next(mut roots: CaptureIterator) = "xcb_screen_next"
+    fn capture_depths(screen: u64) -> CaptureIterator = "xcb_screen_allowed_depths_iterator"
+    fn capture_next_depth(mut depths: CaptureIterator) = "xcb_depth_next"
+    fn capture_visuals(depth: u64) -> CaptureIterator = "xcb_depth_visuals_iterator"
+    fn capture_image(c: u64, format: u8, drawable: u32, x: i16, y: i16, width: u16, height: u16, mask: u32) -> u32 = "xcb_get_image"
+    fn capture_reply(c: u64, cookie: u32, error: u64) -> u64 = "xcb_get_image_reply"
+    fn capture_length(reply: u64) -> i32 = "xcb_get_image_data_length"
+    fn capture_data(reply: u64) -> u64 = "xcb_get_image_data"
+    fn capture_free(reply: u64) = "free"
+}
+
+priv fn capture_format(setup: u64, depth: u8) -> bool needs { CaptureXcb, std.Unsafe } {
+    let formats = CaptureXcb.capture_formats(setup)
+    let data = std.ffi.Ptr.from_raw<u8>(formats.data)
+    for i in 0..formats.remaining {
+        let offset = i.to_u64() * 8
+        if data.read_at(offset) == depth {
+            return data.read_at(offset + 1) == 32
+        }
+    }
+    false
+}
+
+priv fn capture_true_color(screen: u64, id: u32) -> bool needs { CaptureXcb, std.Unsafe } {
+    let depths = CaptureXcb.capture_depths(screen)
+    for _ in 0..depths.remaining {
+        let visuals = CaptureXcb.capture_visuals(depths.data)
+        let ptr = std.ffi.Ptr.from_raw<CaptureVisual>(visuals.data)
+        for i in 0..visuals.remaining {
+            let v = ptr.read_at(i.to_u64())
+            if v.id == id {
+                return v.kind == 4 && v.red == 0xff0000 && v.green == 0xff00 && v.blue == 0xff
+            }
+        }
+        CaptureXcb.capture_next_depth(mut depths)
+    }
+    false
+}
+
+priv fn capture_pixels(width: u16, height: u16) -> u64 fails { CaptureError } {
+    let n = width.to_u64() * height.to_u64()
+    if n == 0 || n > 33554432 { fail .InvalidSize }
+    n
+}
+
+priv fn capture_channels(little: bool) -> (u64, u64, u64) {
+    if little { (2, 1, 0) } else { (1, 2, 3) }
+}
+
+pub fn capture_ppm(path: str) needs { std.sys.Fs, std.Unsafe, CaptureXcb } fails { CaptureError, std.sys.IoError } {
+    if !std.text.starts_with(path, "/") { fail .AbsolutePathRequired }
+    let number: i32 = 0
+    let c = CaptureXcb.capture_connect(0, mut number)
+    if c == 0 { fail .NoDisplay }
+    defer CaptureXcb.capture_disconnect(c)
+    if CaptureXcb.capture_error(c) != 0 { fail .NoDisplay }
+    let setup = CaptureXcb.capture_setup(c)
+    if setup == 0 { fail .NoDisplay }
+    let screens = CaptureXcb.capture_roots(setup)
+    if number < 0 || number >= screens.remaining { fail .NoDisplay }
+    for _ in 0..number { CaptureXcb.capture_next(mut screens) }
+    let s = std.ffi.Ptr.from_raw<CaptureScreen>(screens.data).read()
+    let n = capture_pixels(s.width, s.height)?
+    if (s.depth != 24 && s.depth != 32) || !capture_format(setup, s.depth) || !capture_true_color(screens.data, s.visual) {
+        fail .UnsupportedVisual
+    }
+    let cookie = CaptureXcb.capture_image(c, 2, s.root, 0, 0, s.width, s.height, 0xffffffff)
+    let reply = CaptureXcb.capture_reply(c, cookie, 0)
+    if reply == 0 { fail .ImageFailed }
+    defer CaptureXcb.capture_free(reply)
+    let data = CaptureXcb.capture_data(reply)
+    if data == 0 || CaptureXcb.capture_length(reply) != (n * 4).to_i32() { fail .ImageFailed }
+    let pixels = std.ffi.Ptr.from_raw<u8>(data)
+    let channels = capture_channels(std.ffi.Ptr.from_raw<u8>(setup).read_at(30) == 0)
+    let out = Vec.with_capacity<u8>(n * 3 + 32)
+    out.push_bytes("P6\n${s.width} ${s.height}\n255\n")
+    for i in 0..n {
+        let base = i * 4
+        out.push(pixels.read_at(base + channels.0))
+        out.push(pixels.read_at(base + channels.1))
+        out.push(pixels.read_at(base + channels.2))
+    }
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(out) catch {
+        e => {
+            file.abort()
+            fail e
+        }
+    }
+    file.commit()?
+}

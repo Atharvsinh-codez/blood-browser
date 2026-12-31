@@ -1,0 +1,68 @@
+namespace dive
+
+@derive(std.Json, Eq)
+pub struct ProfileConfig {
+    provider: str
+    model: str
+    max_steps: u64
+    timeout_ms: u64
+    confirm_actions: bool
+}
+
+pub struct ConfigError { message: str }
+
+pub fn config_defaults() -> ProfileConfig {
+    ProfileConfig {
+        provider: "openai"
+        model: "gpt-4.1-mini"
+        max_steps: 20
+        timeout_ms: 30000
+        confirm_actions: true
+    }
+}
+
+pub fn config_validate(profile: ProfileConfig) fails { ConfigError } {
+    if !(profile.provider is "openai" | "anthropic" | "google" | "ollama") {
+        fail ConfigError { message: "Unsupported model provider" }
+    }
+    if profile.model.len == 0 || profile.model.len > 128 {
+        fail ConfigError { message: "Model ID must have 1–128 characters" }
+    }
+    for i in 0..profile.model.len {
+        let c = profile.model.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c is 45 | 46 | 47 | 58 | 95) {
+            fail ConfigError { message: "Invalid character in model ID" }
+        }
+    }
+    if profile.max_steps < 1 || profile.max_steps > 1000 {
+        fail ConfigError { message: "max_steps must be in 1–1000" }
+    }
+    if profile.timeout_ms < 100 || profile.timeout_ms > 600000 {
+        fail ConfigError { message: "timeout_ms must be in 100–600000" }
+    }
+}
+
+priv fn config_check_path(path: str) fails { ConfigError } {
+    if !std.path.is_abs(path) {
+        fail ConfigError { message: "Profile path must be absolute" }
+    }
+}
+
+pub fn config_load(path: str) -> ProfileConfig needs { std.sys.Host } fails { ConfigError, std.sys.IoError } {
+    config_check_path(path)?
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 16384)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return config_defaults()
+        e => fail e
+    }
+    let profile = std.json.decode_bytes<ProfileConfig>(bytes.view_of()) ?? fail ConfigError { message: "Invalid profile JSON" }
+    config_validate(profile)?
+    profile
+}
+
+pub fn config_save(path: str, profile: ProfileConfig) needs { std.sys.Host } fails { ConfigError, std.sys.IoError } {
+    config_check_path(path)?
+    config_validate(profile)?
+    let dir = std.path.parent(path) ?? fail ConfigError { message: "Missing profile directory" }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, "${std.json.encode(profile)}\n")?
+}

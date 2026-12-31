@@ -1,0 +1,92 @@
+namespace dive
+
+priv const PANEL_KEY_PRESS: i32 = 2
+priv const PANEL_FOCUS_IN: i32 = 9
+priv const PANEL_FOCUS_OUT: i32 = 10
+priv const PANEL_EXPOSE: i32 = 12
+priv const PANEL_KEY_MASK: i64 = 1
+priv const PANEL_EXPOSURE_MASK: i64 = 0x8000
+priv const PANEL_FOCUS_MASK: i64 = 0x200000
+
+@repr(C)
+pub struct PanelEvent {
+    kind: i32 = 0
+    padding: i32 = 0
+    payload: [u64; 23] = [0; 23]
+}
+
+pub extern service PanelX11 {
+    fn panel_open(name: u64) -> u64 = "XOpenDisplay";
+    fn panel_root(display: u64) -> u64 = "XDefaultRootWindow";
+    fn panel_window(display: u64, parent: u64, x: i32, y: i32, width: u32, height: u32, border: u32, edge: u64, background: u64) -> u64 = "XCreateSimpleWindow";
+    fn panel_title(display: u64, window: u64, title: std.ffi.CStr) -> i32 = "XStoreName";
+    fn panel_select(display: u64, window: u64, mask: i64) -> i32 = "XSelectInput";
+    fn panel_map(display: u64, window: u64) -> i32 = "XMapWindow";
+    fn panel_gc(display: u64, window: u64, mask: u64, values: u64) -> u64 = "XCreateGC";
+    fn panel_free_gc(display: u64, gc: u64) -> i32 = "XFreeGC";
+    fn panel_color(display: u64, gc: u64, pixel: u64) -> i32 = "XSetForeground";
+    fn panel_rect(display: u64, window: u64, gc: u64, x: i32, y: i32, width: u32, height: u32) -> i32 = "XFillRectangle";
+    fn panel_draw(display: u64, window: u64, gc: u64, x: i32, y: i32, @ptr text: [u8], size: i32) -> i32 = "XDrawString";
+    fn panel_next(display: u64, mut event: PanelEvent) -> i32 = "XNextEvent";
+    fn panel_close(display: u64) -> i32 = "XCloseDisplay";
+}
+
+priv fn panel_text(display: u64, window: u64, gc: u64, x: i32, y: i32, text: str) needs { PanelX11 } {
+    let bytes = std.bytes.of_str(text)
+    let _ = PanelX11.panel_draw(display, window, gc, x, y, bytes.view_of(), text.len().to_i32())
+}
+
+priv fn panel_paint(display: u64, window: u64, gc: u64, focused: bool) needs { PanelX11 } {
+    let _ = PanelX11.panel_color(display, gc, 0x15181f)
+    let _ = PanelX11.panel_rect(display, window, gc, 0, 0, 320, 100)
+    let _ = PanelX11.panel_color(display, gc, 0xff546b)
+    let _ = PanelX11.panel_rect(display, window, gc, 18, 16, 4, 14)
+    let _ = PanelX11.panel_color(display, gc, 0xffffff)
+    panel_text(display, window, gc, 30, 27, "BloodDive")
+    let _ = PanelX11.panel_color(display, gc, if focused { 0x76e2bd } else { 0xffcf84 })
+    panel_text(display, window, gc, 18, 54, if focused { "Keyboard focus: active" } else { "Keyboard focus: elsewhere" })
+    let _ = PanelX11.panel_color(display, gc, 0xb7c0cf)
+    panel_text(display, window, gc, 18, 80, "Press any key here to dismiss")
+}
+
+priv fn panel_focus(kind: i32, previous: bool) -> bool {
+    if kind == PANEL_FOCUS_IN { return true }
+    if kind == PANEL_FOCUS_OUT { return false }
+    previous
+}
+
+pub fn panel_run() -> u8 needs { PanelX11 } {
+    let display = PanelX11.panel_open(0)
+    if display == 0 { return 1 }
+    defer { let _ = PanelX11.panel_close(display) }
+    let window = PanelX11.panel_window(display, PanelX11.panel_root(display), 40, 40, 320, 100, 1, 0x414753, 0x15181f)
+    let gc = PanelX11.panel_gc(display, window, 0, 0)
+    if gc == 0 { return 1 }
+    defer { let _ = PanelX11.panel_free_gc(display, gc) }
+    let _ = PanelX11.panel_title(display, window, c"BloodDive")
+    let _ = PanelX11.panel_select(display, window, PANEL_FOCUS_MASK | PANEL_EXPOSURE_MASK | PANEL_KEY_MASK)
+    let _ = PanelX11.panel_map(display, window)
+    let event = PanelEvent {}
+    let focused = false
+    while true {
+        let _ = PanelX11.panel_next(display, mut event)
+        if event.kind == PANEL_KEY_PRESS { return 0 }
+        let next = panel_focus(event.kind, focused)
+        if next != focused || event.kind == PANEL_EXPOSE {
+            focused = next
+            panel_paint(display, window, gc, focused)
+        }
+    }
+    0
+}
+
+test "panel focus follows FocusIn and FocusOut across Expose" {
+    assert panel_focus(9, false)
+    assert panel_focus(12, true)
+    assert !panel_focus(10, true)
+    assert !panel_focus(12, false)
+}
+
+test "panel event storage fits Xlib's 24 long union on Linux LP64" {
+    assert std.mem.size_of<PanelEvent>() == 192
+}

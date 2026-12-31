@@ -1,0 +1,35 @@
+namespace dive
+
+test "local completion uses fixed curl arguments and JSON stdin" {
+    let prompt = "\"\n--url example.invalid; `whoami` 🐋"
+    let body = std.json.Value.parse(local_body(prompt))?
+    let .Some(field) = body.get_view("prompt") else { assert false; return }
+    assert field.as_str() == .Some(prompt.clone())
+    let cmd = local_command()
+    assert cmd.program == "/usr/bin/curl"
+    assert cmd.args[0] == "--disable"
+    assert cmd.args[cmd.args.len() - 1] == "http://127.0.0.1:8080/completion"
+    assert cmd.args.contains("@-")
+    assert cmd.timeout_ns == 125_000_000_000
+    for arg in cmd.args { assert !arg.contains(prompt) }
+}
+
+test "local completion accepts only a successful HTTP response with text" {
+    let out = std.sys.Output { status: .Code { code: 0 }, stdout: "{\"content\":\"hi\\nthere\"}\n200", stderr: "" }
+    assert local_response(out).text == "hi\nthere"
+    out.timed_out = true
+    assert local_response(out).error != ""
+    out.timed_out = false
+    out.status = .Code { code: 7 }
+    assert local_response(out).error != ""
+    out.status = .Code { code: 0 }
+    let cases: Vec<str> = [
+        "{\"content\":\"hidden\"}\n302", "{\"content\":\"hidden\"}\n500",
+        "{\"content\":\"hidden\",\"error\":true}\n200", "not JSON\n200",
+        "{}\n200", "{\"content\":1}\n200", "{\"content\":\"  \"}\n200"
+    ]
+    for sample in cases {
+        out.stdout = sample.clone()
+        assert local_response(out).error != ""
+    }
+}

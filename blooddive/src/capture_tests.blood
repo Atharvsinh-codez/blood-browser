@@ -1,0 +1,30 @@
+namespace dive
+
+test "capture rejects empty and oversized screens before requesting pixels" {
+    assert (try capture_pixels(0, 720)) is .Err(.InvalidSize)
+    assert (try capture_pixels(1280, 0)) is .Err(.InvalidSize)
+    assert (try capture_pixels(65535, 65535)) is .Err(.InvalidSize)
+    assert (try capture_pixels(8192, 4097)) is .Err(.InvalidSize)
+    assert (try capture_pixels(8192, 4096)) is .Ok(33554432)
+}
+
+test "capture maps both X11 image byte orders to PPM RGB" {
+    let little = capture_channels(true)
+    let big = capture_channels(false)
+    assert little.0 == 2 && little.1 == 1 && little.2 == 0
+    assert big.0 == 1 && big.1 == 2 && big.2 == 3
+}
+
+test "capture refuses relative destinations before opening the display" {
+    provide { std.sys.Host, std.Unsafe, CaptureXcb } {
+        let rejected = try {
+            capture_ppm("relative.ppm")?
+            false
+        } catch {
+            CaptureError.AbsolutePathRequired => true
+            CaptureError.NoDisplay | CaptureError.InvalidSize | CaptureError.UnsupportedVisual | CaptureError.ImageFailed => false
+            std.sys.IoError { .. } => false
+        }
+        assert rejected
+    }
+}

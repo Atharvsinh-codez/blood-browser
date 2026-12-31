@@ -1,0 +1,80 @@
+namespace dive
+
+priv const PLANNER_MAX_BYTES: u64 = 65536
+priv const PLANNER_MAX_STEPS: u64 = 32
+
+@derive(std.Json, Copy)
+@std.Json(tag: "tool", rename_all: "snake_case", deny_unknown_fields)
+priv enum PlannerStep { Observe, Scroll, Click, TypeText, Hotkey }
+
+priv fn planner_tool(step: PlannerStep) -> str {
+    match step {
+        .Observe => "observe"
+        .Scroll => "scroll"
+        .Click => "click"
+        .TypeText => "type_text"
+        .Hotkey => "hotkey"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PlannerPlan {
+    revision: u64
+    window: u64
+    generation: u64
+    target: str
+    steps: Vec<PlannerStep>
+}
+
+pub struct PlannerError { pub message: str }
+
+pub fn planner_jsonl(text: str) -> str fails { PlannerError } {
+    if text.len() > PLANNER_MAX_BYTES { fail PlannerError { message: "plan exceeds 64 KiB" } }
+    let plan = std.json.decode<PlannerPlan>(text) ?? fail PlannerError { message: "invalid plan schema or tool" }
+    if plan.steps.is_empty() || plan.steps.len() > PLANNER_MAX_STEPS {
+        fail PlannerError { message: "expected 1 to 32 steps" }
+    }
+    if plan.revision == 0 || plan.window == 0 || plan.generation == 0 {
+        fail PlannerError { message: "revision, window and generation must be positive" }
+    }
+    if plan.target.len() > 256 || plan.target.trim() == "" {
+        fail PlannerError { message: "target must be nonblank and at most 256 bytes" }
+    }
+    let lines: Vec<str> = []
+    for step in plan.steps {
+        let record = Action {
+            seq: lines.len() + 1, revision: plan.revision, window: plan.window,
+            generation: plan.generation, tool: planner_tool(step), target: plan.target.clone()
+        }
+        lines.push(std.json.encode(record))
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn planner_command(path: str) -> u8 needs { std.sys.Host } {
+    if !path.starts_with("/") {
+        std.sys.Stdio.eprintln("plan: expected an absolute input path")
+        return 2
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? {
+        std.sys.Stdio.eprintln("plan: cannot open input")
+        return 1
+    }
+    let bytes = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(fd, 0, PLANNER_MAX_BYTES + 1, mut bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if !(read is .Ok(_)) || !(closed is .Ok(_)) {
+        std.sys.Stdio.eprintln("plan: cannot read input")
+        return 1
+    }
+    let text = bytes.to_str() ?? {
+        std.sys.Stdio.eprintln("plan: expected UTF-8")
+        return 2
+    }
+    let output = planner_jsonl(text) catch {
+        PlannerError { message } => { std.sys.Stdio.eprintln("plan: $message"); return 2 }
+    }
+    std.sys.Stdio.write_out(output) ?? return 1
+    0
+}

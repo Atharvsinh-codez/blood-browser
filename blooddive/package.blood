@@ -1,0 +1,10 @@
+Package {
+    name: "dive"
+    version: "0.1.0"
+    src: "src"
+    entry: "dive.main"
+    ffi: Ffi {
+        symbols: ["xcb_*", "memcpy", "free", "XOpenDisplay", "XDefaultRootWindow", "XCreateSimpleWindow", "XStoreName", "XSelectInput", "XMapWindow", "XCreateGC", "XFreeGC", "XSetForeground", "XFillRectangle", "XDrawString", "XNextEvent", "XCloseDisplay"]
+        linux: Link { libs: ["xcb", "X11"] }
+    }
+}

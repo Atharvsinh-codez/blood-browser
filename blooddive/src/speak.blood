@@ -1,0 +1,42 @@
+namespace dive
+
+priv fn speak_engine() -> Option<str> needs { std.sys.Host } {
+    for name in ["espeak-ng", "espeak"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) {
+            if std.path.OsPath.from_str(path).is_absolute() { return .Some(path) }
+        }
+    }
+    .None
+}
+
+priv fn speak_render(engine: str, text: str, path: str) -> bool needs { std.sys.Host } {
+    let cmd = std.sys.command(engine)
+    std.sys.arg(mut cmd, "--stdin")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 60000000000)
+    let child = std.sys.spawn_stdin(cmd) ?? return false
+    child.write_all(text) catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            return false
+        }
+    }
+    let status = child.close_exit() ?? return false
+    if status != (.Code { code: 0 }) { return false }
+    let info = std.sys.Fs.stat(path) ?? return false
+    info.len > 44
+}
+
+priv fn speak_wav(text: str, path: str) -> str needs { std.sys.Host } {
+    if text.trim() == "" { return "Nothing to speak" }
+    if !std.path.OsPath.from_str(path).is_absolute() { return "Use an absolute WAV output path" }
+    let .Some(engine) = speak_engine() else { return "Install espeak-ng or espeak on PATH to generate speech" }
+    let file = std.sys.AtomicFile.create(path, 0o600) ?? return "Cannot create WAV output: $path"
+    if !speak_render(engine, text, file.temp_path().to_str_lossy()) {
+        file.abort()
+        return "Speech synthesis failed: $engine"
+    }
+    file.commit() catch { std.sys.IoError { .. } => return "Cannot save WAV output: $path" }
+    ""
+}

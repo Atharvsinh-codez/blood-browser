@@ -1,0 +1,90 @@
+namespace dive
+
+priv fn delta(payload: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(payload)
+    let root = std.json.Cursor.new(bytes)
+    if root.get_field("choices")?.is_some() {
+        return root.field("choices")?.index(0)?.field("delta")?.str_or("content", "")?
+    }
+    if root.get_field("candidates")?.is_some() {
+        let parts = root.field("candidates")?.index(0)?.field("content")?.field("parts")?
+        let text = ""
+        while parts.next_elem()? is .Some(part) {
+            text.push(part.str_or("text", "")?)
+        }
+        return text
+    }
+    if root.str_or("type", "")? == "content_block_delta" {
+        return root.field("delta")?.field("text")?.as_str()?
+    }
+    root.field("content")?.as_str()?
+}
+
+priv struct Stream {
+    pending: str = ""
+    done: bool = false
+}
+
+priv fn model_line(mut stream: Stream, mut s: Session, line: str) -> str {
+    if stream.done || !line.starts_with("data:") { return "" }
+    let payload = line[5..].trim()
+    if payload == "[DONE]" {
+        stream.done = true
+    } else {
+        let .Ok(chunk) = try delta(payload) else {
+            stream.done = true
+            return "invalid-delta\n"
+        }
+        if stream.pending.len() + chunk.len() > 65536 {
+            stream.done = true
+            return "oversize-action\n"
+        }
+        stream.pending.push(chunk)
+    }
+    let report = ""
+    while !stream.pending.is_empty() {
+        let end = stream.pending.find("\n") ?? stream.pending.len()
+        if end == stream.pending.len() && !stream.done { break }
+        let item = stream.pending[..end].trim()
+        stream.pending = if end == stream.pending.len() { "" } else { stream.pending[end + 1..].clone() }
+        if item.is_empty() { continue }
+        let .Ok(action) = try std.json.decode<Action>(item) else {
+            stream.done = true
+            report.push("invalid-action\n")
+            break
+        }
+        report.push(propose(mut s, action))
+        report.push("\n")
+    }
+    report
+}
+
+test "provider envelopes yield text" {
+    assert delta("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}")? == "hi"
+    assert delta("{\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}")? == "hi"
+    assert delta("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"},{\"text\":\"!\"}]}}]}")? == "hi!"
+    assert delta("{\"content\":\"hi\"}")? == "hi"
+}
+
+test "every character split produces one verdict" {
+    let a = Action { seq: 1, revision: 1, window: 3, generation: 1, tool: "observe", target: "文" }
+    let text = std.json.encode(a)
+    for i in 0..=text.len() {
+        if !text.is_char_boundary(i) { continue }
+        let stream = Stream {}
+        let s = Session { window: 3, generation: 1 }
+        for chunk in [text[..i].clone(), text[i..].clone()] {
+            let data = std.json.encode(chunk)
+            assert model_line(mut stream, mut s, "data: {\"content\":$data}") == ""
+        }
+        assert model_line(mut stream, mut s, "data: [DONE]") == "recorded\n"
+        assert model_line(mut stream, mut s, "data: [DONE]") == ""
+    }
+}
+
+test "model text cannot approve its own actions" {
+    let stream = Stream {}
+    let s = Session {}
+    assert model_line(mut stream, mut s, "data: {\"content\":\"approve {}\\n\"}") == "invalid-action\n"
+    assert s.approved.is_empty()
+}

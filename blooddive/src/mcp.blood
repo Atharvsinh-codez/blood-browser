@@ -1,0 +1,75 @@
+namespace dive
+
+priv fn mcp_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn mcp_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn mcp_field(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(field) { field.as_str() ?? "" } else { "" }
+}
+
+priv fn mcp_tools() -> Vec<str> {
+    ["desktop_observe", "desktop_act", "desktop_status", "desktop_stop", "desktop_lens"]
+}
+
+priv fn mcp_list() -> str {
+    let entries: Vec<str> = []
+    for name in mcp_tools() {
+        let description = match name {
+            "desktop_status" => "Report whether a live desktop backend is available."
+            "desktop_observe" => "Read focused window geometry when observation is enabled."
+            "desktop_act" => "Perform a desktop action (backend unavailable)."
+            "desktop_stop" => "Stop desktop control (backend unavailable)."
+            _ => "Inspect a desktop region (backend unavailable)."
+        }
+        entries.push("{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+    }
+    let tools = std.text.join(entries, ",")
+    "{\"tools\":[$tools]}"
+}
+
+priv fn mcp_call(id: str, params: std.json.Value, observation: str) -> str {
+    let name = mcp_field(params, "name")
+    if !mcp_tools().contains(name) {
+        return mcp_error(id, -32602, "Missing or unknown tool name")
+    }
+    if params.get_view("arguments") is .Some(args) {
+        if !args.is_object() { return mcp_error(id, -32602, "Expected an arguments object") }
+    }
+    if !observation.is_empty() && (name == "desktop_observe" || name == "desktop_status") {
+        let text = if name == "desktop_status" { "Read-only observation enabled" } else { observation.clone() }
+        return mcp_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":false}")
+    }
+    if name == "desktop_status" {
+        return mcp_result(id, r#"{"content":[{"type":"text","text":"Live desktop backend unavailable. Desktop control is disabled."}],"isError":false}"#)
+    }
+    mcp_result(id, r#"{"content":[{"type":"text","text":"Live desktop backend unavailable. No operation performed."}],"isError":true}"#)
+}
+
+pub fn mcp_handle(line: str, observation: str = "") -> str {
+    let request = std.json.decode_value_bytes(std.bytes.of_str(line), 64) ?? return mcp_error("null", -32700, "Parse error")
+    let method = mcp_field(request, "method")
+    if mcp_field(request, "jsonrpc") != "2.0" || method == "" {
+        return mcp_error("null", -32600, "Invalid request")
+    }
+    let .Some(token) = request.get_view("id") else { return "" }
+    if !token.is_str() && token.as_i64().is_none() && token.as_u64().is_none() {
+        return mcp_error("null", -32600, "Invalid request id")
+    }
+    let id = token.encode()
+    let params = request.get("params") ?? .Null
+    if request.get_view("params").is_some() && !params.is_object() {
+        return mcp_error(id, -32602, "Expected a params object")
+    }
+    match method {
+        "initialize" => mcp_result(id, r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"blooddive","version":"0.1.0"}}"#)
+        "ping" => mcp_result(id, "{}")
+        "tools/list" => mcp_result(id, mcp_list())
+        "tools/call" => mcp_call(id, params, observation)
+        _ => mcp_error(id, -32601, "Method not found")
+    }
+}

@@ -1,0 +1,49 @@
+namespace dive
+
+priv fn planner_fixture(steps: str) -> str {
+    "{\"revision\":3,\"window\":9,\"generation\":2,\"target\":\"editor\",\"steps\":[$steps]}"
+}
+
+priv fn planner_rejected(text: str) -> bool {
+    try { let _ = planner_jsonl(text)?; false } catch { PlannerError { .. } => true }
+}
+
+test "planner emits one line per step in order with a single binding" {
+    let output = planner_jsonl(planner_fixture(r#"{"tool":"observe"},{"tool":"scroll"},{"tool":"click"},{"tool":"type_text"},{"tool":"hotkey"}"#))?
+    let tools = ["observe", "scroll", "click", "type_text", "hotkey"]
+    let count: u64 = 0
+    for line in output.lines() {
+        let record = std.json.decode<Action>(line)?
+        assert record.seq == count + 1
+        assert record.revision == 3 && record.window == 9 && record.generation == 2
+        assert record.target == "editor"
+        assert record.tool == tools[count]
+        count += 1
+    }
+    assert count == 5 && output.ends_with("\n")
+}
+
+test "planner rejects invalid tools and binding or sequence overrides" {
+    for steps in [
+        "", "null", r#"{"tool":"click"},{"tool":"exec"}"#,
+        r#"{"tool":"click","tool":"observe"}"#, r#"{"tool":"observe","seq":42}"#,
+        r#"{"tool":"click","window":4}"#, r#"{"tool":"click","target":"other"}"#,
+        r#"{"tool":"click","generation":99}"#, r#"{"tool":1}"#, r#"{"tool":{"observe":{}}}"#
+    ] {
+        assert planner_rejected(planner_fixture(steps))
+    }
+    for text in [
+        "{", "{}", r#"{"revision":1,"window":0,"generation":2,"target":"editor","steps":[{"tool":"click"}]}"#,
+        r#"{"revision":1,"window":2,"generation":1,"target":"   ","steps":[{"tool":"click"}]}"#
+    ] {
+        assert planner_rejected(text)
+    }
+}
+
+test "planner accepts exactly the limit but never truncates longer plans" {
+    let steps: Vec<str> = []
+    for _ in 0..PLANNER_MAX_STEPS { steps.push(r#"{"tool":"observe"}"#) }
+    assert !planner_rejected(planner_fixture(std.text.join(steps, ",")))
+    steps.push(r#"{"tool":"observe"}"#)
+    assert planner_rejected(planner_fixture(std.text.join(steps, ",")))
+}

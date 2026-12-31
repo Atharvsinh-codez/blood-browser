@@ -1,0 +1,109 @@
+namespace dive
+
+pub struct PcmRing {
+    samples: Vec<i16>
+    next: u64 = 0
+    count: u64 = 0
+}
+
+pub fn PcmRing.new(capacity: u64) -> PcmRing {
+    PcmRing { samples: Vec.filled(capacity, 0) }
+}
+
+pub fn PcmRing.push(mut ring: PcmRing, pcm: [i16]) {
+    let capacity = ring.samples.len()
+    if capacity == 0 { return }
+    for sample in pcm {
+        ring.samples[ring.next] = sample
+        ring.next = (ring.next + 1) % capacity
+        if ring.count < capacity { ring.count += 1 }
+    }
+}
+
+pub fn PcmRing.snapshot(ring: PcmRing) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(ring.count)
+    let start = ring.next + ring.samples.len() - ring.count
+    for i in 0..ring.count {
+        out.push(ring.samples[(start + i) % ring.samples.len()])
+    }
+    out
+}
+
+@derive(Copy)
+pub struct EnergyVad {
+    pub rms_threshold: u16 = 600
+    pub release_frames: u64 = 5
+    remaining: u64 = 0
+}
+
+pub fn EnergyVad.speech(mut vad: EnergyVad, frame: [i16]) -> bool {
+    if frame.is_empty() { return false }
+    let energy = 0u64
+    for sample in frame {
+        let amplitude = sample.to_i64()
+        energy += (amplitude * amplitude).to_u64()
+    }
+    let threshold = vad.rms_threshold.to_u64()
+    if energy / frame.len() >= threshold * threshold {
+        vad.remaining = vad.release_frames
+        return true
+    }
+    if vad.remaining == 0 { return false }
+    vad.remaining -= 1
+    true
+}
+
+pub enum VoiceAction {
+    Wait
+    Steer(str)
+    Correct(str)
+    Stop
+}
+
+pub struct VoiceSteering {
+    issued: str = ""
+    stopped: bool = false
+}
+
+pub fn VoiceSteering.reset(mut voice: VoiceSteering) {
+    voice = VoiceSteering {}
+}
+
+priv fn voice_word(token: str) -> str {
+    let end = token.len()
+    while end > 0 {
+        match token.byte(end - 1) {
+            '.' | ',' | '?' | '!' | ':' | ';' => end -= 1
+            _ => break
+        }
+    }
+    std.text.lower(token[..end])
+}
+
+pub fn VoiceSteering.partial(mut voice: VoiceSteering, transcript: str) -> VoiceAction {
+    if voice.stopped { return .Wait }
+    let words: Vec<str> = []
+    let correction = false
+    for token in transcript.split_whitespace() {
+        let word = voice_word(token)
+        if word.is_empty() { continue }
+        if word == "stop" || word == "cancel" {
+            voice.stopped = true
+            return .Stop
+        }
+        if word == "instead" {
+            correction = true
+        } else if word == "actually" || word == "correction" || word == "no" {
+            correction = true
+            words.clear()
+        } else if words.len() < 3 {
+            words.push(move word)
+        }
+    }
+    if words.len() < 3 && (!correction || words.is_empty()) { return .Wait }
+    let command = std.text.join(words, " ")
+    if voice.issued == command { return .Wait }
+    let replace = correction || !voice.issued.is_empty()
+    voice.issued = command.clone()
+    if replace { .Correct(move command) } else { .Steer(move command) }
+}

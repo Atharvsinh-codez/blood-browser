@@ -1,0 +1,157 @@
+namespace dive
+
+priv const WM_NAME: u32 = 39
+priv const WM_CLASS: u32 = 67
+
+pub struct DesktopWindow {
+    pub id: u32
+    pub root: u32
+    pub title: str
+    pub class_name: str
+    pub width: u16
+    pub height: u16
+}
+
+pub extern service DesktopX11 {
+    fn connect(display: u64, screen: u64) -> u64 = "xcb_connect";
+    fn disconnect(conn: u64) = "xcb_disconnect";
+    fn has_error(conn: u64) -> i32 = "xcb_connection_has_error";
+    fn focus(conn: u64) -> u32 = "xcb_get_input_focus";
+    fn focus_reply(conn: u64, cookie: u32, error: u64) -> u64 = "xcb_get_input_focus_reply";
+    fn geometry(conn: u64, id: u32) -> u32 = "xcb_get_geometry";
+    fn geometry_reply(conn: u64, cookie: u32, error: u64) -> u64 = "xcb_get_geometry_reply";
+    fn tree(conn: u64, id: u32) -> u32 = "xcb_query_tree";
+    fn tree_reply(conn: u64, cookie: u32, error: u64) -> u64 = "xcb_query_tree_reply";
+    fn atom(conn: u64, existing: u8, length: u16, name: std.ffi.CStr) -> u32 = "xcb_intern_atom";
+    fn atom_reply(conn: u64, cookie: u32, error: u64) -> u64 = "xcb_intern_atom_reply";
+    fn property(conn: u64, remove: u8, id: u32, key: u32, kind: u32, offset: u32, length: u32) -> u32 = "xcb_get_property";
+    fn property_reply(conn: u64, cookie: u32, error: u64) -> u64 = "xcb_get_property_reply";
+    fn value(reply: u64) -> u64 = "xcb_get_property_value";
+    fn value_length(reply: u64) -> i32 = "xcb_get_property_value_length";
+    fn copy_bytes(@ptr mut dest: [u8], src: u64, count: u64) -> u64 = "memcpy";
+    fn release(reply: u64) = "free";
+    fn send(conn: u64, propagate: u8, window: u32, mask: u32, @ptr event: [u8]) -> u32 = "xcb_send_event_checked";
+    fn check(conn: u64, cookie: u32) -> u64 = "xcb_request_check";
+}
+
+priv fn desktop_field(conn: u64, id: u32, key: u32) -> str needs { DesktopX11 } {
+    if key == 0 { return "" }
+    let cookie = DesktopX11.property(conn, 0, id, key, 0, 0, 1024)
+    let reply = DesktopX11.property_reply(conn, cookie, 0)
+    if reply == 0 { return "" }
+    defer DesktopX11.release(reply)
+    let n = DesktopX11.value_length(reply)
+    if n <= 0 || n > 4096 { return "" }
+    let buf: [u8; 4096] = [0; 4096]
+    let end = n.to_u64()
+    DesktopX11.copy_bytes(mut buf, DesktopX11.value(reply), end)
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < end && buf[at] != 0 { at += 1 }
+    if key == WM_CLASS && at + 1 < end && buf[at + 1] != 0 {
+        at += 1
+        start = at
+        while at < end && buf[at] != 0 { at += 1 }
+    }
+    std.text.from_utf8_lossy(buf[start..at])
+}
+
+priv fn desktop_reply_id(reply: u64) -> u32 needs { DesktopX11 } {
+    if reply == 0 { return 0 }
+    defer DesktopX11.release(reply)
+    let buf: [u8; 12] = [0; 12]
+    DesktopX11.copy_bytes(mut buf, reply, 12)
+    std.bytes.load_u32_le(buf, 8)
+}
+
+pub fn desktop_foreground() -> Option<DesktopWindow> needs { DesktopX11 } {
+    let conn = DesktopX11.connect(0, 0)
+    if conn == 0 { return .None }
+    defer DesktopX11.disconnect(conn)
+    if DesktopX11.has_error(conn) != 0 { return .None }
+    let id = desktop_reply_id(DesktopX11.focus_reply(conn, DesktopX11.focus(conn), 0))
+    if id <= 1 { return .None }
+    let name = desktop_reply_id(DesktopX11.atom_reply(conn, DesktopX11.atom(conn, 1, 12, c"_NET_WM_NAME"), 0))
+    let title = ""
+    let class_name = ""
+    for depth in 0..16 {
+        title = desktop_field(conn, id, name)
+        if title.is_empty() { title = desktop_field(conn, id, WM_NAME) }
+        class_name = desktop_field(conn, id, WM_CLASS)
+        if !title.is_empty() || !class_name.is_empty() || depth == 15 { break }
+        let parent = DesktopX11.tree_reply(conn, DesktopX11.tree(conn, id), 0)
+        if parent == 0 { return .None }
+        let tree: [u8; 16] = [0; 16]
+        DesktopX11.copy_bytes(mut tree, parent, 16)
+        DesktopX11.release(parent)
+        let next = std.bytes.load_u32_le(tree, 12)
+        if next == 0 || next == std.bytes.load_u32_le(tree, 8) { break }
+        id = next
+    }
+    let reply = DesktopX11.geometry_reply(conn, DesktopX11.geometry(conn, id), 0)
+    if reply == 0 { return .None }
+    defer DesktopX11.release(reply)
+    let geometry: [u8; 20] = [0; 20]
+    DesktopX11.copy_bytes(mut geometry, reply, 20)
+    .Some(DesktopWindow {
+        id, title, class_name,
+        root: std.bytes.load_u32_le(geometry, 8),
+        width: std.bytes.load_u16_le(geometry, 16),
+        height: std.bytes.load_u16_le(geometry, 18)
+    })
+}
+
+priv fn button_event(w: DesktopWindow, button: u8, x: u16, y: u16, release: bool) -> [u8; 32] {
+    let event: [u8; 32] = [0; 32]
+    event[0] = if release { 5 } else { 4 }
+    event[1] = button
+    std.bytes.store_u32_le_slice(mut event, 8, w.root)
+    std.bytes.store_u32_le_slice(mut event, 12, w.id)
+    std.bytes.store_u16_le_slice(mut event, 24, x)
+    std.bytes.store_u16_le_slice(mut event, 26, y)
+    if release { std.bytes.store_u16_le_slice(mut event, 28, 256 << (button.to_u16() - 1)) }
+    event[30] = 1
+    event
+}
+
+priv fn send_pointer(id: u64, kind: str, x: u64, y: u64) -> str needs { DesktopX11 } {
+    let button: u8 = match kind {
+        "click" => 1
+        "scroll-up" => 4
+        "scroll-down" => 5
+        _ => return "invalid action"
+    }
+    let conn = DesktopX11.connect(0, 0)
+    if conn == 0 { return "no display" }
+    defer DesktopX11.disconnect(conn)
+    if DesktopX11.has_error(conn) != 0 { return "no display" }
+    let .Some(w) = desktop_foreground() else { return "no focus" }
+    if privacy_excluded(w.title, w.class_name, [], []) { return "excluded window" }
+    if w.id.to_u64() != id || id == w.root.to_u64() { return "focus mismatch" }
+    if x >= w.width.to_u64() || y >= w.height.to_u64() || x > 32767 || y > 32767 {
+        return "outside window"
+    }
+    for release in [false, true] {
+        let event = button_event(w, button, x.to_u16(), y.to_u16(), release)
+        let mask: u32 = if release { 8 } else { 4 }
+        let ticket = DesktopX11.send(conn, 0, w.id, mask, event)
+        let error = DesktopX11.check(conn, ticket)
+        if error != 0 {
+            DesktopX11.release(error)
+            return "X11 request failed"
+        }
+    }
+    "sent"
+}
+
+test "button events preserve the exact destination and coordinates" {
+    let w = DesktopWindow { id: 19283, root: 278, title: "", class_name: "", width: 640, height: 480 }
+    let press = button_event(w, 1, 480, 23, false)
+    assert press[0] == 4
+    assert std.bytes.load_u32_le(press, 12) == 19283
+    assert std.bytes.load_u16_le(press, 24) == 480
+    assert std.bytes.load_u16_le(press, 26) == 23
+    let release = button_event(w, 5, 22, 18, true)
+    assert release[0] == 5
+    assert std.bytes.load_u16_le(release, 28) == 4096
+}

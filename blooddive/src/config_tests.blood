@@ -1,0 +1,61 @@
+namespace dive
+
+test "profile defaults, atomic replacement and invalid save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("profiles/current.json")?
+        let profile = config_load(path)?
+        assert profile == config_defaults()
+        assert !std.sys.Fs.exists(path)?
+        config_save(path, profile)?
+        profile.model = "local/model:1.5"
+        profile.provider = "ollama"
+        profile.max_steps = 42
+        profile.confirm_actions = false
+        config_save(path, profile)?
+        assert config_load(path)? == profile
+        profile.max_steps = 0
+        assert try { config_save(path, profile)?; false } catch { ConfigError { .. } => true, e => fail e }
+        assert config_load(path)?.max_steps == 42
+    }
+}
+
+test "profiles reject malformed data and relative paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("broken.json")?
+        for text in ["{", "[]", r#"{"max_steps":"20"}"#] {
+            std.sys.write_text(path, text)?
+            assert try { let _ = config_load(path)?; false } catch { ConfigError { .. } => true, e => fail e }
+            assert std.sys.Fs.read_text(path)? == text
+        }
+        assert try { let _ = config_load("relative.json")?; false } catch { ConfigError { .. } => true, e => fail e }
+    }
+}
+
+test "profile validates model, provider and request limits" {
+    let profile = config_defaults()
+    profile.provider = "unknown"
+    assert (try config_validate(profile)) is .Err(_)
+    profile.provider = "openai"
+    profile.model = "bad\nmodel"
+    assert (try config_validate(profile)) is .Err(_)
+    profile.model = "ok"
+    profile.timeout_ms = 600001
+    assert (try config_validate(profile)) is .Err(_)
+}
+
+test "saving a profile does not copy credential fields from imported JSON" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("import.json")?
+        std.sys.write_text(path, r#"{"provider":"openai","model":"example","max_steps":1,"timeout_ms":5000,"confirm_actions":true,"api_key":"discard-me"}"#)?
+        let profile = config_load(path)?
+        config_save(path, profile)?
+        let saved = std.sys.Fs.read_text(path)?
+        assert !saved.contains("api_key") && !saved.contains("discard-me")
+    }
+}

@@ -1,0 +1,96 @@
+namespace dive
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Action {
+    seq: u64
+    revision: u64
+    window: u64
+    generation: u64
+    tool: str
+    target: str
+}
+
+priv struct Session {
+    revision: u64 = 1
+    window: u64 = 0
+    generation: u64 = 0
+    last: u64 = 0
+    stopped: bool = false
+    approved: str = ""
+}
+
+priv fn propose(mut s: Session, a: Action) -> str {
+    if s.stopped { return "stopped" }
+    if a.revision != s.revision { return "stale-plan" }
+    if s.window == 0 || a.window != s.window { return "wrong-window" }
+    if a.generation != s.generation { return "stale-target" }
+    if a.seq <= s.last { return "duplicate" }
+    if a.seq - s.last != 1 { return "out-of-order" }
+    if a.target.trim().is_empty() || a.target.len() > 4096 { return "invalid-target" }
+    match a.tool {
+        "observe" | "scroll" => {}
+        "click" | "type_text" | "hotkey" => {
+            if s.approved != std.json.encode(a) { return "confirmation-required" }
+        }
+        _ => { return "unknown-tool" }
+    }
+    s.approved = ""
+    s.last = a.seq
+    "recorded"
+}
+
+priv fn replay_line(mut s: Session, line: str) -> str {
+    if line == "stop" {
+        s.stopped = true
+        s.approved = ""
+        return "stopped"
+    }
+    if line == "replan" {
+        s.revision += 1
+        s.last = 0
+        s.approved = ""
+        return "plan ${s.revision}"
+    }
+    if line.starts_with("focus ") {
+        s.window = std.num.parse_u64(line[6..]) ?? 0
+        s.generation += 1
+        s.approved = ""
+        return "window ${s.window} generation ${s.generation}"
+    }
+    let confirm = line.starts_with("approve ")
+    let payload = line[if confirm { 8 } else { 0 }..].clone()
+    let .Ok(action) = try std.json.decode<Action>(payload) else { return "invalid-action" }
+    if confirm {
+        s.approved = std.json.encode(action)
+        return "approval-recorded"
+    }
+    propose(mut s, action)
+}
+
+test "approval binds exactly one action" {
+    let s = Session { window: 9, generation: 2 }
+    let action = Action { seq: 1, revision: 1, window: 9, generation: 2, tool: "click", target: "save" }
+    assert propose(mut s, action) == "confirmation-required"
+    s.approved = std.json.encode(action)
+    action.target = "delete"
+    assert propose(mut s, action) == "confirmation-required"
+    action.target = "save"
+    assert propose(mut s, action) == "recorded"
+    assert propose(mut s, action) == "duplicate"
+    assert s.approved.is_empty()
+}
+
+test "changes invalidate stale work" {
+    let s = Session {}
+    let a = Action { seq: 1, revision: 1, window: 9, generation: 1, tool: "scroll", target: "down" }
+    assert propose(mut s, a) == "wrong-window"
+    assert replay_line(mut s, "focus 9") == "window 9 generation 1"
+    assert replay_line(mut s, std.json.encode(a)) == "recorded"
+    assert replay_line(mut s, "focus 9") == "window 9 generation 2"
+    assert propose(mut s, a) == "stale-target"
+    assert replay_line(mut s, "replan") == "plan 2"
+    assert propose(mut s, a) == "stale-plan"
+    assert replay_line(mut s, "stop") == "stopped"
+    assert propose(mut s, a) == "stopped"
+}

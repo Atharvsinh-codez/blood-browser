@@ -1,0 +1,54 @@
+namespace dive
+
+pub struct LocalReply {
+    text: str = ""
+    error: str = ""
+}
+
+priv fn local_command() -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    let args: Vec<str> = [
+        "--disable", "--silent", "--noproxy", "*",
+        "--connect-timeout", "3", "--max-time", "120",
+        "--max-filesize", "1048576", "--write-out", "\n%{http_code}",
+        "--header", "Content-Type: application/json", "--data-binary", "@-",
+        "http://127.0.0.1:8080/completion"
+    ]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 125_000_000_000)
+    cmd
+}
+
+priv fn local_body(prompt: str) -> str {
+    "{\"prompt\":${std.json.encode<str>(prompt)},\"n_predict\":512,\"stream\":false}"
+}
+
+priv fn local_response(out: std.sys.Output) -> LocalReply {
+    if out.timed_out || out.status is .Code { code: 28 } {
+        return LocalReply { error: "Local completion timed out." }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return LocalReply { error: "Could not complete the request. Check llama-server at 127.0.0.1:8080." }
+    }
+    let body = std.text.strip_suffix(out.stdout, "\n200") ?? return LocalReply { error: "llama-server did not return HTTP 200." }
+    let invalid = LocalReply { error: "Expected a nonempty completion from llama-server." }
+    if body.len() > 1_048_576 { return invalid }
+    let value = std.json.decode_value_bytes(body, 32) ?? return invalid
+    if value.get_view("error").is_some() { return invalid }
+    let .Some(content) = value.get_view("content") else { return invalid }
+    let .Some(text) = content.as_str() else { return invalid }
+    if text.trim().is_empty() { return invalid }
+    LocalReply { text }
+}
+
+pub fn local_complete(prompt: str) -> LocalReply needs { std.sys.Process } {
+    if prompt.trim().is_empty() { return LocalReply { error: "A prompt is required." } }
+    let child = std.sys.spawn_stdin(local_command()) ?? return LocalReply { error: "Cannot start /usr/bin/curl." }
+    if (try child.write_all(local_body(prompt))).is_err() {
+        child.abort()
+        return LocalReply { error: "Cannot send the local prompt." }
+    }
+    let out = child.close() ?? return LocalReply { error: "Failed to read the local completion." }
+    local_response(out)
+}

@@ -1,0 +1,26 @@
+namespace dive
+
+test "privacy excludes private windows and credential apps by either identifier" {
+    assert privacy_excluded("Example — PRIVATE Browsing", "Firefox", [], [])
+    assert privacy_excluded("Vault", "org.keepassXC.KeePassXC", [], [])
+    assert privacy_excluded("BitWarden", "", [], [])
+    assert privacy_excluded(" ", "\t", [], [])
+    assert !privacy_excluded("Example", "Firefox", [], [])
+}
+
+test "privacy extra exclusions are scoped, case insensitive and additive" {
+    assert privacy_excluded("Budget — Büro", "Editor", [" BÜRO "], [])
+    assert privacy_excluded("Notes", "com.example.Chat", [], ["CHAT"])
+    assert !privacy_excluded("Notes", "Chat", ["chat", " "], ["notes", ""])
+    assert privacy_excluded("Incognito", "Browser", ["other"], ["other"])
+}
+
+test "privacy masks protected controls and sensitive role or label without leaking length" {
+    assert privacy_redact("Edit", "Name", "x", true) == "[REDACTED]"
+    assert privacy_redact("AXSecureTextField", "", "synthetic-value", false) == "[REDACTED]"
+    for label in ["New Password", "api_key", "CC-number", "One-Time Code", "Enter PIN:", "CVV", "accessToken"] {
+        assert privacy_redact("Edit", label, "synthetic-value", false) == "[REDACTED]"
+    }
+    assert privacy_redact("Edit", "Search", "sample query", false) == "sample query"
+    assert !privacy_sensitive("Edit", "Pinterest", false)
+}

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Car Horizon — Rain Circuit</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#070b0f;color:white;font:12px system-ui;overflow:hidden;user-select:none;touch-action:none}
+canvas{display:block;width:100vw;height:100dvh}
+#help,#status{position:fixed;left:50%;transform:translateX(-50%);white-space:nowrap;letter-spacing:.06em;text-shadow:0 1px 4px black;transition:opacity .4s}
+#help{bottom:4%;display:flex;gap:22px;color:#dde7ec}
+kbd,button{border:1px solid #fff5;border-radius:5px;background:#101518b3;color:white;padding:4px 7px;font:bold 11px system-ui}
+#status{top:6%;font:600 15px monospace;background:#080e14bb;padding:10px 18px;border-radius:4px}
+#touch{display:none;position:fixed;bottom:6%;inset-inline:4%;gap:10px}
+button{font-size:16px;height:54px;width:62px;touch-action:none}
+button:active{background:#477389aa}
+@media(pointer:coarse),(max-width:760px){#touch{display:flex}#help{display:none}}
+</style>
+<div id="help"><span><kbd>W A S D</kbd> Drive</span><span><kbd>Space</kbd> Handbrake</span><span><kbd>C</kbd> Camera</span><span><kbd>R</kbd> Reset</span><span><kbd>M</kbd> Sound</span></div>
+<div id="status">Loading rain circuit…</div>
+<div id="touch"><button data-key="KeyA" aria-label="Left">◀</button><button data-key="KeyD" aria-label="Right">▶</button><button data-key="KeyC" style="margin:auto">Cam</button><button data-key="KeyS">Brake</button><button data-key="KeyW">Go</button></div>
+<script type="module" src="/src/main.js"></script>
+</html>

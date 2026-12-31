@@ -1,0 +1,74 @@
+name: BloodDive native builds
+on:
+  push:
+    branches: [blooddive-native, main]
+    paths: ['blooddive/**', '.github/workflows/blooddive-native.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: blooddive
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libxcb1-dev libx11-dev
+      - name: Install Blood on Linux or Apple Silicon
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then test "$(uname -m)" = arm64; fi
+          script="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o "$script"
+          echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  $script" | shasum -a 256 -c -
+          sh "$script" --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood and locate the Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install-blood.ps1"
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1' -OutFile $script
+          if ((Get-FileHash $script).Hash -ne 'f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af') { throw 'Installer checksum mismatch' }
+          pwsh -File $script -Version 0.0.28 -NoPathUpdate -InstallRoot "$env:RUNNER_TEMP\Blood"
+          if ($LASTEXITCODE) { throw 'Blood installation failed' }
+          "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          "LIB=$env:LIB" >> $env:GITHUB_ENV
+          "INCLUDE=$env:INCLUDE" >> $env:GITHUB_ENV
+          "BLOOD_CPU=x86-64" >> $env:GITHUB_ENV
+      - name: Check, test and build the native executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood lint
+          blood test --release
+          exe=BloodDive
+          if [ "$RUNNER_OS" = Windows ]; then exe=BloodDive.exe; fi
+          blood build --release -o "$exe"
+          "./$exe" --help
+          result=$(printf '%s\n' 'focus 7' '{"seq":1,"revision":1,"generation":1,"window":7,"tool":"click","target":"test"}' | "./$exe" replay)
+          printf '%s\n' "$result" | tr -d '\r' | grep -Fx confirmation-required
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BloodDive-unsigned-${{ matrix.os }}
+          path: blooddive/BloodDive*
+          if-no-files-found: error
+          retention-days: 7

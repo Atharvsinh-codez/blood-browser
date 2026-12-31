@@ -26,7 +26,7 @@ priv fn history_public(task: str, private_values: Vec<str>) -> bool {
 }
 
 priv fn history_load(path: str, private_values: Vec<str>) -> Option<Vec<HistoryEntry>> needs { std.sys.Host } {
-    if !std.path.is_abs(path) { return .None }
+    if !std.path.OsPath.from_str(path).is_absolute() { return .None }
     let entries: Vec<HistoryEntry> = []
     let exists = std.sys.Fs.exists(path) ?? return .None
     if !exists { return .Some(move entries) }

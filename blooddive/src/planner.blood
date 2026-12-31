@@ -53,7 +53,7 @@ pub fn planner_jsonl(text: str) -> str fails { PlannerError } {
 }
 
 pub fn planner_command(path: str) -> u8 needs { std.sys.Host } {
-    if !std.path.is_abs(path) {
+    if !std.path.OsPath.from_str(path).is_absolute() {
         std.sys.Stdio.eprintln("plan: expected an absolute input path")
         return 2
     }

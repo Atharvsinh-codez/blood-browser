@@ -43,7 +43,7 @@ pub fn config_validate(profile: ProfileConfig) fails { ConfigError } {
 }
 
 priv fn config_check_path(path: str) fails { ConfigError } {
-    if !std.path.is_abs(path) {
+    if !std.path.OsPath.from_str(path).is_absolute() {
         fail ConfigError { message: "Profile path must be absolute" }
     }
 }
@@ -62,7 +62,9 @@ pub fn config_load(path: str) -> ProfileConfig needs { std.sys.Host } fails { Co
 pub fn config_save(path: str, profile: ProfileConfig) needs { std.sys.Host } fails { ConfigError, std.sys.IoError } {
     config_check_path(path)?
     config_validate(profile)?
-    let dir = std.path.parent(path) ?? fail ConfigError { message: "Missing profile directory" }
+    let dest = std.path.OsPath.from_str(path)
+    let .Some(parent) = dest.parent() else { fail ConfigError { message: "Missing profile directory" } }
+    let dir = std.text.from_utf8_slice(parent) ?? fail ConfigError { message: "Invalid profile directory" }
     std.sys.Fs.make_dir_all(dir)?
     std.sys.write_text(path, "${std.json.encode(profile)}\n")?
 }

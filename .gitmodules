@@ -1,0 +1,3 @@
+[submodule "blooddive/BUADive"]
+	path = blooddive/BUADive
+	url = https://github.com/AliSharjeell/BUADive

@@ -1,0 +1,100 @@
+namespace dive
+
+priv const DIALOG_MB_YESNOCANCEL: u32 = 0x03
+priv const DIALOG_MB_DEFBUTTON2: u32 = 0x100
+priv const DIALOG_MB_WARNING: u32 = 0x30
+priv const DIALOG_MB_INFO: u32 = 0x40
+priv const DIALOG_IDYES: i32 = 6
+priv const DIALOG_IDOK: i32 = 1
+priv const DIALOG_CF_OTHER: u64 = 2
+priv const DIALOG_CF_DEFAULT: u64 = 0
+
+pub extern service WinDialog {
+    @target(os = "windows")
+    fn dialog_message_box(owner: u64, @ptr message: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
+}
+
+pub extern service MacDialog {
+    @target(os = "macos")
+    fn dialog_string(allocator: u64, @ptr bytes: [u8], length: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    @target(os = "macos")
+    fn dialog_alert(timeout: f64, flags: u64, icon: u64, sound: u64, localization: u64, title: u64, message: u64, primary: u64, alternate: u64, other: u64, mut response: u64) -> i32 = "CFUserNotificationDisplayAlert";
+    @target(os = "macos")
+    fn dialog_release(value: u64) = "CFRelease";
+}
+
+priv fn dialog_valid(message: str) -> bool {
+    !message.contains("\0") && !message.trim().is_empty()
+}
+
+priv fn dialog_title(confirm: bool) -> str {
+    if confirm { "BloodDive — Allow this action once?" } else { "BloodDive" }
+}
+
+priv fn dialog_win_result(confirm: bool, result: i32) -> bool {
+    if confirm { result == DIALOG_IDYES } else { result == DIALOG_IDOK }
+}
+
+pub fn win_dialog(message: str, confirm: bool) -> bool needs { WinDialog } {
+    if !dialog_valid(message) { return false }
+    let title = std.sys.utf8_to_utf16_nul(dialog_title(confirm))
+    let text = std.sys.utf8_to_utf16_nul(message)
+    let flags = if confirm { DIALOG_MB_DEFBUTTON2 | DIALOG_MB_WARNING | DIALOG_MB_YESNOCANCEL } else { DIALOG_MB_INFO }
+    dialog_win_result(confirm, WinDialog.dialog_message_box(0, text.view_of(), title.view_of(), flags))
+}
+
+priv fn dialog_mac_string(text: str) -> u64 needs { MacDialog } {
+    let bytes = std.bytes.of_str(text)
+    MacDialog.dialog_string(0, bytes.view_of(), text.len().to_i64(), 0x08000100, 0)
+}
+
+priv fn dialog_mac_result(confirm: bool, status: i32, response: u64) -> bool {
+    status == 0 && response == (if confirm { DIALOG_CF_OTHER } else { DIALOG_CF_DEFAULT })
+}
+
+pub fn mac_dialog(message: str, confirm: bool) -> bool needs { MacDialog } {
+    if !dialog_valid(message) { return false }
+    let title = dialog_mac_string(dialog_title(confirm))
+    if title == 0 { return false }
+    defer { MacDialog.dialog_release(title) }
+    let text = dialog_mac_string(message)
+    if text == 0 { return false }
+    defer { MacDialog.dialog_release(text) }
+    let primary = dialog_mac_string(if confirm { "Deny" } else { "OK" })
+    if primary == 0 { return false }
+    defer { MacDialog.dialog_release(primary) }
+    let cancel: u64 = if confirm { dialog_mac_string("Cancel") } else { 0 }
+    if confirm && cancel == 0 { return false }
+    defer { if cancel != 0 { MacDialog.dialog_release(cancel) } }
+    let allow: u64 = if confirm { dialog_mac_string("Allow Once") } else { 0 }
+    if confirm && allow == 0 { return false }
+    defer { if allow != 0 { MacDialog.dialog_release(allow) } }
+    let response: u64 = 3
+    let level: u64 = if confirm { 2 } else { 1 }
+    let status = MacDialog.dialog_alert(0.0, level, 0, 0, 0, title, text, primary, cancel, allow, mut response)
+    dialog_mac_result(confirm, status, response)
+}
+
+test "dialogs reject blank and NUL-truncated actions" {
+    assert !dialog_valid("  \n")
+    assert !dialog_valid("Open\0hidden")
+    assert dialog_valid("Open café")
+}
+
+test "Windows confirmation requires Yes, not OK, No, Cancel or error" {
+    assert dialog_win_result(true, 6)
+    assert !dialog_win_result(true, 1)
+    assert !dialog_win_result(true, 7)
+    assert !dialog_win_result(true, 2)
+    assert !dialog_win_result(true, 0)
+    assert dialog_win_result(false, 1)
+}
+
+test "macOS confirmation requires successful Allow Once response only" {
+    assert dialog_mac_result(true, 0, 2)
+    assert !dialog_mac_result(true, 0, 0)
+    assert !dialog_mac_result(true, 0, 1)
+    assert !dialog_mac_result(true, 0, 3)
+    assert !dialog_mac_result(true, -1, 2)
+    assert dialog_mac_result(false, 0, 0)
+}

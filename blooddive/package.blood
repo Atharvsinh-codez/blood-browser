@@ -4,7 +4,16 @@ Package {
     src: "src"
     entry: "dive.main"
     ffi: Ffi {
-        symbols: ["xcb_*", "memcpy", "free", "XOpenDisplay", "XDefaultRootWindow", "XCreateSimpleWindow", "XStoreName", "XSelectInput", "XMapWindow", "XCreateGC", "XFreeGC", "XSetForeground", "XFillRectangle", "XDrawString", "XNextEvent", "XCloseDisplay"]
+        symbols: [
+            "xcb_*", "memcpy", "free", "XOpenDisplay", "XDefaultRootWindow", "XCreateSimpleWindow", "XStoreName", "XSelectInput", "XMapWindow", "XCreateGC", "XFreeGC", "XSetForeground", "XFillRectangle", "XDrawString", "XNextEvent", "XCloseDisplay"
+            "GetForegroundWindow", "GetWindowThreadProcessId", "GetClientRect", "GetWindowTextW", "GetClassNameW", "ClientToScreen", "PostMessageW", "MessageBoxW"
+            "GetGUIThreadInfo", "GetAncestor", "OpenProcess", "QueryFullProcessImageNameW", "GetSystemWindowsDirectoryW", "GetPackageFamilyName", "CloseHandle", "SendMessageTimeoutW"
+            "GetDesktopWindow", "GetShellWindow", "IsWindowVisible", "IsIconic", "GetWindowRect", "PrintWindow", "CreateCompatibleDC", "CreateDIBSection", "SelectObject", "GdiFlush", "DeleteObject", "DeleteDC"
+            "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "@indirect"
+            "AX*", "CF*", "CG*", "proc_pidpath"
+        ]
+        windows: Link { libs: ["user32", "kernel32", "gdi32", "ole32"] }
+        macos: Link { frameworks: ["CoreFoundation", "ApplicationServices", "CoreGraphics"] }
         linux: Link { libs: ["xcb", "X11"] }
     }
 }

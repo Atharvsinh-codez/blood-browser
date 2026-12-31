@@ -1,0 +1,164 @@
+namespace dive
+
+priv const WINEDIT_GETTEXT: u32 = 0x000d
+priv const WINEDIT_GETTEXTLENGTH: u32 = 0x000e
+priv const WINEDIT_REPLACESEL: u32 = 0x00c2
+priv const WINEDIT_BLOCK_ABORT_EXIT: u32 = 0x0023
+
+@repr(C)
+pub struct WinEditGuiThread {
+    size: u32 = 72
+    flags: u32 = 0
+    active: u64 = 0
+    focus: u64 = 0
+    rest: [u64; 6] = [0; 6]
+}
+
+pub extern service WinEdit {
+    @target(os = "windows")
+    fn we_foreground() -> u64 = "GetForegroundWindow";
+    @target(os = "windows")
+    fn we_thread(window: u64, @ptr mut pid: [u32]) -> u32 = "GetWindowThreadProcessId";
+    @target(os = "windows")
+    fn we_gui(thread: u32, mut info: WinEditGuiThread) -> i32 = "GetGUIThreadInfo";
+    @target(os = "windows")
+    fn we_ancestor(window: u64, flags: u32) -> u64 = "GetAncestor";
+    @target(os = "windows")
+    fn we_class(window: u64, @ptr mut name: [u16], capacity: i32) -> i32 = "GetClassNameW";
+    @target(os = "windows")
+    fn we_open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os = "windows")
+    fn we_image(process: u64, flags: u32, @ptr mut path: [u16], @ptr mut size: [u32]) -> i32 = "QueryFullProcessImageNameW";
+    @target(os = "windows")
+    fn we_windows(@ptr mut path: [u16], size: u32) -> u32 = "GetSystemWindowsDirectoryW";
+    @target(os = "windows")
+    fn we_family(process: u64, @ptr mut size: [u32], @ptr mut name: [u16]) -> i32 = "GetPackageFamilyName";
+    @target(os = "windows")
+    fn we_close(process: u64) -> i32 = "CloseHandle";
+    @target(os = "windows")
+    fn we_send(window: u64, message: u32, count: u64, @ptr mut data: [u16], flags: u32, timeout: u32, @ptr mut result: [u64]) -> i64 = "SendMessageTimeoutW";
+}
+
+priv fn winedit_class(window: u64) -> str needs { WinEdit } {
+    let name: [u16; 64] = [0; 64]
+    let size = WinEdit.we_class(window, mut name, 64)
+    if size <= 0 || size >= 63 { return "" }
+    std.utf16.utf16_to_utf8_strict(name[0..size.to_u64()]) ?? ""
+}
+
+priv fn winedit_system_image(path: str, windows: str) -> bool {
+    !windows.is_empty() && (path == "$windows\\system32\\notepad.exe" || path == "$windows\\notepad.exe")
+}
+
+priv fn winedit_notepad(process: u64) -> bool needs { WinEdit } {
+    let path: [u16; 1024] = [0; 1024]
+    let size: [u32; 1] = [1024]
+    if WinEdit.we_image(process, 0, mut path, mut size) == 0 || size[0] >= 1024 { return false }
+    let image = std.text.ascii_lower_str(std.utf16.utf16_to_utf8_strict(path[0..size[0].to_u64()]) ?? "")
+    if !image.ends_with("\\notepad.exe") { return false }
+    let length = WinEdit.we_windows(mut path, 1024)
+    if length == 0 || length >= 1024 { return false }
+    let windows = std.text.ascii_lower_str(std.utf16.utf16_to_utf8_strict(path[0..length.to_u64()]) ?? "")
+    if winedit_system_image(image, windows) { return true }
+    size[0] = 1024
+    if WinEdit.we_family(process, mut size, mut path) != 0 || size[0] <= 1 || size[0] > 1024 { return false }
+    let family = std.utf16.utf16_to_utf8_strict(path[0..size[0].to_u64() - 1]) ?? ""
+    family == "Microsoft.WindowsNotepad_8wekyb3d8bbwe"
+}
+
+priv fn winedit_focus(id: u64, thread: u32, pid: u32) -> u64 needs { WinEdit } {
+    let gui = WinEditGuiThread {}
+    if WinEdit.we_gui(thread, mut gui) == 0 || gui.active != id || gui.focus == 0 || gui.focus == id { return 0 }
+    if (gui.flags & 0x1e) != 0 { return 0 }
+    let owner: [u32; 1] = [0]
+    if WinEdit.we_thread(id, mut owner) != thread || owner[0] != pid || winedit_class(id) != "Notepad" { return 0 }
+    if WinEdit.we_thread(gui.focus, mut owner) != thread || owner[0] != pid || WinEdit.we_ancestor(gui.focus, 2) != id { return 0 }
+    let kind = winedit_class(gui.focus)
+    if kind != "Edit" && kind != "RichEditD2DPT" { return 0 }
+    if WinEdit.we_foreground() != id { return 0 }
+    gui.focus
+}
+
+priv fn winedit_exact(data: [u16], count: u64, expected: [u16]) -> bool {
+    if count != expected.len() || count >= data.len() { return false }
+    for i in 0..expected.len() {
+        if data[i] != expected[i] { return false }
+    }
+    data[count] == 0
+}
+
+priv fn winedit_matches(editor: u64, expected: [u16]) -> bool needs { WinEdit } {
+    let result: [u64; 1] = [0]
+    let data: [u16; 1026] = [65535; 1026]
+    if expected.len() + 2 > data.len() { return false }
+    if WinEdit.we_send(editor, WINEDIT_GETTEXTLENGTH, 0, mut data, WINEDIT_BLOCK_ABORT_EXIT, 300, mut result) == 0 || result[0] != expected.len() { return false }
+    if WinEdit.we_send(editor, WINEDIT_GETTEXT, expected.len() + 2, mut data, WINEDIT_BLOCK_ABORT_EXIT, 300, mut result) == 0 { return false }
+    winedit_exact(data, result[0], expected)
+}
+
+priv fn winedit_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 1024 { return false }
+    for b in std.bytes.of_str(text).view_of() {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn win_editor(id: u64, text: str) -> str needs { WinEdit } {
+    if !winedit_valid(text) { return "invalid text" }
+    if id == 0 || WinEdit.we_foreground() != id { return "focus mismatch" }
+    let owner: [u32; 1] = [0]
+    let thread = WinEdit.we_thread(id, mut owner)
+    if thread == 0 || owner[0] == 0 { return "missing owner" }
+    let process = WinEdit.we_open(0x1000, 0, owner[0])
+    if process == 0 { return "cannot check owner" }
+    defer { let _ = WinEdit.we_close(process) }
+    if !winedit_notepad(process) { return "not Notepad" }
+    let editor = winedit_focus(id, thread, owner[0])
+    if editor == 0 { return "no focused Notepad editor" }
+    let units = std.utf16.utf8_to_utf16(text)
+    let count = units.len()
+    units.push(0)
+    let result: [u64; 1] = [0]
+    if !winedit_matches(editor, units[0..0]) { return "cannot confirm empty editor" }
+    if winedit_focus(id, thread, owner[0]) != editor { return "focus mismatch" }
+    if WinEdit.we_send(editor, WINEDIT_REPLACESEL, 1, mut units, WINEDIT_BLOCK_ABORT_EXIT, 300, mut result) == 0 { return "edit outcome unknown" }
+    if winedit_focus(id, thread, owner[0]) != editor || !winedit_matches(editor, units[0..count]) || winedit_focus(id, thread, owner[0]) != editor {
+        return "edit outcome unknown"
+    }
+    "verified"
+}
+
+test "Windows edit accepts bounded single-line text only" {
+    assert winedit_valid("Hello 你好 🌏")
+    assert !winedit_valid("")
+    assert !winedit_valid("hidden\x00suffix")
+    assert !winedit_valid("line\nbreak")
+    let text = ""
+    for _ in 0..1024 { text.push("A") }
+    assert winedit_valid(text)
+    text.push("B")
+    assert !winedit_valid(text)
+    assert std.mem.size_of<WinEditGuiThread>() == 72
+}
+
+test "Windows editor requires exact terminated UTF-16 readback" {
+    let units = std.utf16.utf8_to_utf16("🌏")
+    let data: [u16; 3] = [0xd83c, 0xdf0f, 0]
+    assert winedit_exact(data, 2, units)
+    assert !winedit_exact(data, 1, units)
+    assert !winedit_exact(data[0..2], 2, units)
+    assert !winedit_exact(data, 0, units[0..0])
+    assert winedit_exact(data[2..3], 0, units[0..0])
+    data[2] = 1
+    assert !winedit_exact(data, 2, units)
+    data[2] = 0
+    data[1] = 0xdf0e
+    assert !winedit_exact(data, 2, units)
+}
+
+test "Windows editor checks the full system image path" {
+    assert winedit_system_image("c:\\windows\\system32\\notepad.exe", "c:\\windows")
+    assert !winedit_system_image("c:\\temp\\notepad.exe", "c:\\windows")
+    assert !winedit_system_image("c:\\windows\\system32\\notepad.exe.bak", "c:\\windows")
+}

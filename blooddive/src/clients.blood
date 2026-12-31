@@ -60,11 +60,11 @@ priv fn clients_prompt(provider: str, executable: str, prompt: str, opt_in: bool
     -> ClientsReply needs { std.sys.Process } {
     if !opt_in { return ClientsReply { error: "Sending a prompt requires explicit consent" } }
     if provider != "claude" && provider != "codex" { return ClientsReply { error: "Unknown provider" } }
+    if timeout_ms == 0 || timeout_ms > 600_000 { return ClientsReply { error: "Invalid provider timeout" } }
     let path = std.path.OsPath.from_str(executable)
     if !path.is_absolute() || path.has_nul() {
         return ClientsReply { error: "Provide an absolute CLI executable path" }
     }
-    if timeout_ms == 0 || timeout_ms > 600_000 { return ClientsReply { error: "Invalid provider timeout" } }
     if prompt.trim().is_empty() { return ClientsReply { error: "Empty prompt" } }
     let cmd = clients_command(provider, executable, timeout_ms)
     let output = clients_send(cmd, prompt) catch {

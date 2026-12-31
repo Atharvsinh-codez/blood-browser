@@ -1,0 +1,97 @@
+namespace dive
+
+pub extern service MacEdit {
+    @target(os = "macos")
+    fn ax_type() -> u64 = "AXUIElementGetTypeID";
+    @target(os = "macos")
+    fn path(pid: i32, @ptr mut buffer: [u8], size: u32) -> i32 = "proc_pidpath";
+    @target(os = "macos")
+    fn writable(element: u64, key: u64, mut result: u8) -> i32 = "AXUIElementIsAttributeSettable";
+    @target(os = "macos")
+    fn set(element: u64, key: u64, value: u64) -> i32 = "AXUIElementSetAttributeValue";
+    @target(os = "macos")
+    fn string(allocator: u64, @ptr bytes: [u8], length: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+}
+
+priv fn macedit_string(text: str) -> u64 needs { MacEdit } {
+    MacEdit.string(0, std.bytes.of_str(text), text.len().to_i64(), MAC_UTF8, 0)
+}
+
+priv fn macedit_attribute(element: u64, name: std.ffi.CStr, kind: u64) -> u64 needs { MacDesktop } {
+    let value = mac_attribute(element, name)
+    if value == 0 { return 0 }
+    if MacDesktop.type_id(value) != kind {
+        MacDesktop.release(value)
+        return 0
+    }
+    value
+}
+
+priv fn macedit_matches(element: u64, name: std.ffi.CStr, expected: u64, kind: u64) -> bool needs { MacDesktop } {
+    let value = macedit_attribute(element, name, kind)
+    if value == 0 { return false }
+    defer MacDesktop.release(value)
+    MacDesktop.equal(value, expected)
+}
+
+priv fn macedit_allowed_path(path: str) -> bool {
+    path == "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
+}
+
+priv fn macedit_textedit(pid: i32) -> bool needs { MacEdit } {
+    let path: [u8; 4096] = [0; 4096]
+    let count = MacEdit.path(pid, mut path, 4096)
+    if count <= 0 || count >= 4096 { return false }
+    macedit_allowed_path(std.text.from_utf8_lossy(path[0..count.to_u64()]))
+}
+
+pub fn mac_editor(id: u64, text: str) -> str needs { MacDesktop, MacEdit } {
+    if id == 0 || text.is_empty() { return "invalid editor request" }
+    if !MacDesktop.trusted() { return "accessibility unavailable" }
+    let system = MacDesktop.system()
+    if system == 0 { return "accessibility unavailable" }
+    defer MacDesktop.release(system)
+    let ax = MacEdit.ax_type()
+    let app = macedit_attribute(system, c"AXFocusedApplication", ax)
+    if app == 0 { return "no focused application" }
+    defer MacDesktop.release(app)
+    let pid: i32 = 0
+    if MacDesktop.pid(app, mut pid) != 0 || pid <= 0 || !macedit_textedit(pid) { return "not TextEdit" }
+    let window = macedit_attribute(app, c"AXFocusedWindow", ax)
+    if window == 0 { return "no focused window" }
+    defer MacDesktop.release(window)
+    let window_pid: i32 = 0
+    if MacDesktop.pid(window, mut window_pid) != 0 || window_pid != pid { return "focus mismatch" }
+    let .Some(origin) = mac_pair(window, c"AXPosition", 1) else { return "unknown window position" }
+    let .Some(size) = mac_pair(window, c"AXSize", 2) else { return "unknown window size" }
+    if mac_window_id(pid, origin, size) != id { return "focus mismatch" }
+    let .Some(subrole) = mac_text(window, c"AXSubrole") else { return "unknown window type" }
+    if subrole != "AXStandardWindow" { return "not a document window" }
+    let .Some(title) = mac_text(window, c"AXTitle") else { return "unknown window title" }
+    if privacy_excluded(title, "TextEdit", [], []) { return "excluded window" }
+    let area = macedit_attribute(app, c"AXFocusedUIElement", ax)
+    if area == 0 { return "no focused editor" }
+    defer MacDesktop.release(area)
+    let owner: i32 = 0
+    let .Some(role) = mac_text(area, c"AXRole") else { return "unknown editor type" }
+    if MacDesktop.pid(area, mut owner) != 0 || owner != pid || role != "AXTextArea" ||
+        !macedit_matches(area, c"AXWindow", window, ax) { return "not a TextEdit document" }
+    let key = macedit_string("AXValue")
+    if key == 0 { return "invalid attribute" }
+    defer MacDesktop.release(key)
+    let writable: u8 = 0
+    if MacEdit.writable(area, key, mut writable) != 0 || writable == 0 { return "read-only document" }
+    let replacement = macedit_string(text)
+    if replacement == 0 { return "invalid text" }
+    defer MacDesktop.release(replacement)
+    if !macedit_matches(system, c"AXFocusedApplication", app, ax) ||
+        !macedit_matches(app, c"AXFocusedWindow", window, ax) ||
+        !macedit_matches(app, c"AXFocusedUIElement", area, ax) { return "focus mismatch" }
+    let before = macedit_attribute(area, c"AXValue", MacDesktop.string_type())
+    if before == 0 { return "cannot inspect document" }
+    defer MacDesktop.release(before)
+    if MacDesktop.length(before) != 0 { return "document not empty" }
+    if MacEdit.set(area, key, replacement) != 0 { return "write failed" }
+    if !macedit_matches(area, c"AXValue", replacement, MacDesktop.string_type()) { return "readback failed" }
+    "verified"
+}

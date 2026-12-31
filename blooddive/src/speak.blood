@@ -1,6 +1,8 @@
 namespace dive
 
 priv fn speak_engine() -> Option<str> needs { std.sys.Host } {
+    if std.os.target() is .Windows { return .Some("Windows SAPI") }
+    if std.os.target() is .MacOs { return .Some("/usr/bin/say") }
     for name in ["espeak-ng", "espeak"] {
         if std.sys.which(name, .BinaryOnly) is .Some(path) {
             if std.path.OsPath.from_str(path).is_absolute() { return .Some(path) }
@@ -11,8 +13,14 @@ priv fn speak_engine() -> Option<str> needs { std.sys.Host } {
 
 priv fn speak_render(engine: str, text: str, path: str) -> bool needs { std.sys.Host } {
     let cmd = std.sys.command(engine)
-    std.sys.arg(mut cmd, "--stdin")
-    std.sys.arg(mut cmd, "-w")
+    if std.os.target() is .MacOs {
+        std.sys.arg(mut cmd, "--file-format=WAVE")
+        std.sys.arg(mut cmd, "--data-format=LEI16@22050")
+        std.sys.arg(mut cmd, "-o")
+    } else {
+        std.sys.arg(mut cmd, "--stdin")
+        std.sys.arg(mut cmd, "-w")
+    }
     std.sys.arg(mut cmd, path)
     std.sys.timeout(mut cmd, 60000000000)
     let child = std.sys.spawn_stdin(cmd) ?? return false
@@ -23,16 +31,43 @@ priv fn speak_render(engine: str, text: str, path: str) -> bool needs { std.sys.
         }
     }
     let status = child.close_exit() ?? return false
-    if status != (.Code { code: 0 }) { return false }
-    let info = std.sys.Fs.stat(path) ?? return false
-    info.len > 44
+    status == (.Code { code: 0 }) && speak_is_wave(path)
 }
 
-priv fn speak_wav(text: str, path: str) -> str needs { std.sys.Host } {
+priv fn speak_is_wave(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    let info = try std.sys.Fs.stat_fd(fd)
+    let header = try std.sys.Fs.read_exact_at(fd, 0, 12)
+    std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = info else { return false }
+    let .Ok(wav) = header else { return false }
+    stat.len > 44 && wav.slice(0, 4) == std.bytes.of_str("RIFF") && wav.slice(8, 12) == std.bytes.of_str("WAVE")
+}
+
+priv fn speak_cleanup(tmp: std.path.OsPath, error: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(tmp) catch {
+        std.sys.IoError { .. } => return "$error; cannot remove temporary WAV: ${tmp.display_safe()}"
+    }
+    error.clone()
+}
+
+priv fn speak_wav(text: str, path: str) -> str needs { std.sys.Host, std.Unsafe, SpeakSapi } {
     if text.trim() == "" { return "Nothing to speak" }
+    if text.contains("\0") { return "Speech text cannot contain NUL" }
     if !std.path.OsPath.from_str(path).is_absolute() { return "Use an absolute WAV output path" }
     let .Some(engine) = speak_engine() else { return "Install espeak-ng or espeak on PATH to generate speech" }
     let file = std.sys.AtomicFile.create(path, 0o600) ?? return "Cannot create WAV output: $path"
+    if std.os.target() is .Windows {
+        let (tmp, fd) = file.into_parts()
+        std.sys.Fs.close_quiet(move fd)
+        if !speak_sapi_render(text, tmp) {
+            return speak_cleanup(tmp, "Speech synthesis failed: $engine")
+        }
+        std.sys.Fs.rename(tmp.to_str_lossy(), path) catch {
+            std.sys.IoError { .. } => return speak_cleanup(tmp, "Cannot save WAV output: $path")
+        }
+        return ""
+    }
     if !speak_render(engine, text, file.temp_path().to_str_lossy()) {
         file.abort()
         return "Speech synthesis failed: $engine"

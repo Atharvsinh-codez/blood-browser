@@ -1,0 +1,38 @@
+namespace dive
+
+test "WinCapture handles negative virtual coordinates and rejects invalid or excessive dimensions" {
+    let r = WinCaptureRect { left: -8192, top: -100, right: 0, bottom: 3996 }
+    assert wc_dimensions(r) == (8192, 4096)
+    r.bottom = 3997
+    assert wc_dimensions(r) == (0, 0)
+    r.bottom = -100
+    assert wc_dimensions(r) == (0, 0)
+    r.bottom = 0
+    r.right = -9000
+    assert wc_dimensions(r) == (0, 0)
+    r.left = -2147483647
+    r.right = 2147483647
+    assert wc_dimensions(r) == (0, 0)
+}
+
+test "WinCapture emits RGB without DIB padding or alpha" {
+    let bytes: Vec<u8> = []
+    wc_rgb(mut bytes, 0xff123456)
+    wc_rgb(mut bytes, 0x00ff0000)
+    assert bytes == [18, 52, 86, 255, 0, 0]
+}
+
+test "WinCapture replaces the destination with the complete binary PPM" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("window.ppm")?
+        std.sys.write_text(path, "previous capture")?
+        let bytes = wc_ppm(1, 1)
+        wc_rgb(mut bytes, 0x00ff0000)
+        wc_write(path, bytes)?
+        let saved = std.sys.Fs.read(path)?
+        assert saved.slice(0, 11) == std.bytes.of_str("P6\n1 1\n255\n")
+        assert saved.len() == 14 && saved[11] == 255 && saved[12] == 0 && saved[13] == 0
+    }
+}

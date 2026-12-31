@@ -1,0 +1,9 @@
+namespace dive
+
+test "mac editor permits only the system TextEdit executable" {
+    assert macedit_allowed_path("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit")
+    assert !macedit_allowed_path("/Applications/TextEdit.app/Contents/MacOS/TextEdit")
+    assert !macedit_allowed_path("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit Helper")
+    assert !macedit_allowed_path("TextEdit")
+    assert !macedit_allowed_path("")
+}

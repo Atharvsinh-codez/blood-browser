@@ -1,35 +1,82 @@
 namespace dive
 
-test "local completion uses fixed curl arguments and JSON stdin" {
+test "local completion uses a fixed loopback POST and JSON body" {
     let prompt = "\"\n--url example.invalid; `whoami` 🐋"
     let body = std.json.Value.parse(local_body(prompt))?
     let .Some(field) = body.get_view("prompt") else { assert false; return }
     assert field.as_str() == .Some(prompt.clone())
-    let cmd = local_command()
-    assert cmd.program == "/usr/bin/curl"
-    assert cmd.args[0] == "--disable"
-    assert cmd.args[cmd.args.len() - 1] == "http://127.0.0.1:8080/completion"
-    assert cmd.args.contains("@-")
-    assert cmd.timeout_ns == 125_000_000_000
-    for arg in cmd.args { assert !arg.contains(prompt) }
+    let request = std.text.split_once(local_request(prompt, LOCAL_PORT), "\r\n\r\n")?
+    assert request.before.starts_with("POST /completion HTTP/1.0\r\nHost: 127.0.0.1:8080\r\n")
+    assert request.before.contains("Content-Type: application/json\r\n")
+    assert request.before.contains("Content-Length: ${request.after.len()}")
+    assert !request.before.contains(prompt)
+    assert request.after == local_body(prompt)
+}
+
+priv fn local_serve(listener: std.os.Fd, port: u16, response: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let received = std.bytes.Bytes.new()
+    let expected = local_request("hello", port)
+    while received.len() < expected.len() {
+        if std.sys.Net.recv(fd, mut received)? == 0 { break }
+    }
+    assert received.view_of() == std.bytes.of_str(expected).view_of()
+    std.sys.Net.send(fd, response)?
+}
+
+priv fn local_mock(response: str) -> LocalReply needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let client = fork { local_post("hello", port, 3000) }
+        let served = try local_serve(listener, port, response)
+        let reply = std.tasks.Task.join_ok(move client)
+        served?
+        reply
+    }
 }
 
 test "local completion accepts only a successful HTTP response with text" {
-    let out = std.sys.Output { status: .Code { code: 0 }, stdout: "{\"content\":\"hi\\nthere\"}\n200", stderr: "" }
-    assert local_response(out).text == "hi\nthere"
-    out.timed_out = true
-    assert local_response(out).error != ""
-    out.timed_out = false
-    out.status = .Code { code: 7 }
-    assert local_response(out).error != ""
-    out.status = .Code { code: 0 }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let body = "{\"content\":\"hi\\nthere\"}"
+        assert local_mock("HTTP/1.1 200 OK\r\ncontent-length: ${body.len()}\r\n\r\n$body")?.text == "hi\nthere"
+        assert local_mock("HTTP/1.0 200 OK\r\n\r\n$body")?.text == "hi\nthere"
+        assert local_mock("HTTP/1.1 302 Found\r\nLocation: /other\r\n\r\n$body")?.error == "llama-server did not return HTTP 200."
+        assert local_mock("HTTP/1.1 500 Error\r\n\r\n$body")?.error != ""
+        assert local_mock("HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n$body")?.error != ""
+        assert local_mock("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n$body")?.error != ""
+        assert local_mock("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nContent-Length: ${body.len()}\r\n\r\n$body")?.error != ""
+        assert local_mock("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$body")?.error != ""
+        assert local_mock("")?.error != ""
+    }
     let cases: Vec<str> = [
-        "{\"content\":\"hidden\"}\n302", "{\"content\":\"hidden\"}\n500",
-        "{\"content\":\"hidden\",\"error\":true}\n200", "not JSON\n200",
-        "{}\n200", "{\"content\":1}\n200", "{\"content\":\"  \"}\n200"
+        "{\"content\":\"hidden\",\"error\":true}", "not JSON",
+        "{}", "{\"content\":1}", "{\"content\":\"  \"}"
     ]
     for sample in cases {
-        out.stdout = sample.clone()
-        assert local_response(out).error != ""
+        assert local_response(sample).error != ""
+    }
+}
+
+test "local completion enforces prompt header and body bounds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert local_complete("  ").error != ""
+        assert local_complete(std.text.repeat("x", 65_537)).error == "Prompt exceeds 64 KiB."
+        let header = std.text.repeat("x", LOCAL_HEADER_LIMIT)
+        assert local_mock("HTTP/1.0 200 OK\r\nX-Test: $header\r\n\r\n{\"content\":\"hi\"}")?.error != ""
+        let body = "{\"content\":\"hi\"}"
+        let padding = std.text.repeat(" ", LOCAL_BODY_LIMIT - body.len())
+        assert local_mock("HTTP/1.0 200 OK\r\n\r\n$body$padding")?.text == "hi"
+        assert local_mock("HTTP/1.0 200 OK\r\n\r\n$body$padding ")?.error != ""
+    }
+}
+
+test "local completion times out on a stalled server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        assert local_post("hello", std.sys.Net.local_port(listener)?, 100).error == "Local completion timed out."
     }
 }

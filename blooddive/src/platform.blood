@@ -1,0 +1,112 @@
+namespace dive
+
+priv struct NativeWindow {
+    id: u64
+    pid: u64
+    title: str
+    class_name: str
+    width: u64
+    height: u64
+}
+
+priv fn foreground() -> Option<NativeWindow> needs { DesktopX11, WinDesktop, MacDesktop } {
+    if std.os.target() is .MacOs { return mac_foreground() }
+    if std.os.target() is .Windows { return win_foreground() }
+    if std.os.target() is .Linux {
+        let .Some(w) = desktop_foreground() else { return .None }
+        return .Some(NativeWindow {
+            id: w.id.to_u64(), pid: 0, title: w.title.clone(), class_name: w.class_name.clone(),
+            width: w.width.to_u64(), height: w.height.to_u64()
+        })
+    }
+    .None
+}
+
+priv fn eligible_window() -> Option<NativeWindow> needs { DesktopX11, WinDesktop, MacDesktop } {
+    let .Some(w) = foreground() else { return .None }
+    if w.id == 0 || w.width == 0 || w.height == 0 || privacy_excluded(w.title, w.class_name, [], []) {
+        return .None
+    }
+    .Some(move w)
+}
+
+priv fn same_window(before: NativeWindow, after: NativeWindow) -> bool {
+    before.id == after.id && before.pid == after.pid && before.class_name == after.class_name &&
+    before.title == after.title && before.width == after.width && before.height == after.height
+}
+
+priv fn observe() -> str needs { DesktopX11, WinDesktop, MacDesktop } {
+    let .Some(w) = eligible_window() else { return "" }
+    "{\"window\":${w.id},\"width\":${w.width},\"height\":${w.height}}"
+}
+
+priv fn platform_panel() -> u8 needs { PanelX11, WinDialog, MacDialog } {
+    let message = "BloodDive is ready. No desktop task is running."
+    if std.os.target() is .Windows { return if win_dialog(message, false) { 0 } else { 1 } }
+    if std.os.target() is .MacOs { return if mac_dialog(message, false) { 0 } else { 1 } }
+    if std.os.target() is .Linux { return panel_run() }
+    1
+}
+
+priv fn platform_pointer(id: u64, kind: str, x: u64, y: u64) -> str needs { DesktopX11, WinDesktop, MacDesktop } {
+    if !(kind is "click" | "scroll-up" | "scroll-down") { return "invalid action" }
+    let .Some(w) = eligible_window() else { return "no eligible focused window" }
+    if w.id != id { return "focus mismatch" }
+    if x >= w.width || y >= w.height { return "outside window" }
+    let a = Action { seq: 1, revision: 1, window: id, generation: 1, tool: "click", target: "$kind:$x:$y" }
+    let session = Session { window: id, generation: 1, approved: std.json.encode(a) }
+    let .Some(current) = eligible_window() else { return "lost focus" }
+    if !same_window(w, current) { return "window changed" }
+    let verdict = propose(mut session, a)
+    if verdict != "recorded" { return verdict }
+    if std.os.target() is .Windows { return win_pointer(id, kind, x, y) }
+    if std.os.target() is .MacOs { return mac_pointer(id, kind, x, y) }
+    if std.os.target() is .Linux { return send_pointer(id, kind, x, y) }
+    "unsupported platform"
+}
+
+priv fn platform_capture(path: str) needs { std.sys.Fs, std.Unsafe, CaptureXcb } fails { std.sys.IoError, CaptureError } {
+    if std.os.target() is .Linux {
+        capture_ppm(path)?
+        return
+    }
+    fail .UnsupportedVisual
+}
+
+priv fn editor_check() -> str needs { std.sys.Clock, DesktopX11, WinDesktop, MacDesktop, WinDialog, MacDialog, WinEdit, MacEdit } {
+    if !(std.os.target() is .Windows | .MacOs) { return "Requires Windows or macOS" }
+    std.sys.Clock.sleep(std.time.nanos(5000000000))
+    let .Some(before) = eligible_window() else { return "No eligible window. Check accessibility permissions." }
+    let start = std.sys.Clock.now()
+    let text = "BloodDive editor check $start."
+    let a = Action { seq: 1, revision: 1, window: before.id, generation: 1, tool: "type_text", target: text.clone() }
+    let question = "Insert this line once into the empty editor (window ${before.id}, process ${before.pid})?\n\n$text\n\nNo file will be saved. Deny to stop."
+    let consent = if std.os.target() is .Windows {
+        win_dialog(question, true)
+    } else if std.os.target() is .MacOs {
+        mac_dialog(question, true)
+    } else { false }
+    if !consent { return "Denied" }
+    if std.sys.Clock.now() - start > 30000000000 { return "Approval expired" }
+    let .Some(after) = eligible_window() else { return "Focus lost" }
+    if !same_window(before, after) { return "Window changed" }
+    let s = Session { window: before.id, generation: 1, approved: std.json.encode(a) }
+    let verdict = propose(mut s, a)
+    if verdict != "recorded" { return verdict }
+    if std.os.target() is .Windows { return win_editor(before.id, text) }
+    if std.os.target() is .MacOs { return mac_editor(before.id, text) }
+    "Unsupported editor"
+}
+
+test "window identity includes process, title and geometry" {
+    let w = NativeWindow { id: 2, pid: 10, title: "draft", class_name: "editor", width: 80, height: 40 }
+    let other = NativeWindow { id: 2, pid: 11, title: "draft", class_name: "editor", width: 80, height: 40 }
+    assert !same_window(w, other)
+    other.pid = 10
+    assert same_window(w, other)
+    other.title = "private"
+    assert !same_window(w, other)
+    other.title = "draft"
+    other.height = 41
+    assert !same_window(w, other)
+}

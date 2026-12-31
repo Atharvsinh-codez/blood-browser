@@ -1,0 +1,55 @@
+namespace dive
+
+pub extern service SpeakSapi {
+    @target(os = "windows")
+    fn speak_init(reserved: u64, flags: u32) -> i32 = "CoInitializeEx";
+    @target(os = "windows")
+    fn speak_uninit() = "CoUninitialize";
+    @target(os = "windows")
+    fn speak_create(@ptr clsid: [u32], outer: u64, context: u32, @ptr iid: [u32], mut out: u64) -> i32 = "CoCreateInstance";
+    @target(os = "windows")
+    @indirect fn speak_release(fp: u64, object: u64) -> u32;
+    @target(os = "windows")
+    @indirect fn speak_bind(fp: u64, stream: u64, @ptr path: [u16], mode: u32, @ptr format: [u32], @ptr pcm: [u16], events: u64) -> i32;
+    @target(os = "windows")
+    @indirect fn speak_close(fp: u64, stream: u64) -> i32;
+    @target(os = "windows")
+    @indirect fn speak_output(fp: u64, voice: u64, stream: u64, change_format: i32) -> i32;
+    @target(os = "windows")
+    @indirect fn speak_text(fp: u64, voice: u64, @ptr text: [u16], flags: u32, number: u64) -> i32;
+}
+
+priv fn speak_method(object: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+priv fn speak_sapi_voice(text: str, stream: u64) -> bool needs { std.Unsafe, SpeakSapi } {
+    let clsid: [u32; 4] = [0x96749377, 0x11d23391, 0xc000e39e, 0x9673794f]
+    let iid: [u32; 4] = [0x6c44df74, 0x499272b9, 0x99efeca1, 0xd422046e]
+    let voice: u64 = 0
+    if SpeakSapi.speak_create(clsid, 0, 1, iid, mut voice) < 0 || voice == 0 { return false }
+    defer SpeakSapi.speak_release(speak_method(voice, 2), voice)
+    if SpeakSapi.speak_output(speak_method(voice, 13), voice, stream, 0) < 0 { return false }
+    let words = std.utf16.utf8_to_utf16(text)
+    words.push(0)
+    SpeakSapi.speak_text(speak_method(voice, 20), voice, words.view_of(), 0x10, 0) == 0
+}
+
+priv fn speak_sapi_render(text: str, tmp: std.path.OsPath) -> bool needs { std.Unsafe, SpeakSapi, std.sys.Host } {
+    let path = tmp.to_win32_wide() ?? return false
+    let hr = SpeakSapi.speak_init(0, 2)
+    if hr < 0 && hr != -2147417850 { return false }
+    defer { if hr >= 0 { SpeakSapi.speak_uninit() } }
+    let clsid: [u32; 4] = [0x715d9c59, 0x11d24442, 0xc0000596, 0x28e68e4f]
+    let iid: [u32; 4] = [0x12e3cca9, 0x44c57518, 0x5abae7a5, 0x9e92cb79]
+    let stream: u64 = 0
+    if SpeakSapi.speak_create(clsid, 0, 1, iid, mut stream) < 0 || stream == 0 { return false }
+    defer SpeakSapi.speak_release(speak_method(stream, 2), stream)
+    let wave_format_ex: [u32; 4] = [0xc31adbae, 0x4ff5527f, 0x2bf630a2, 0x0cf71fb6]
+    let pcm: [u16; 9] = [1, 1, 22050, 0, 44100, 0, 2, 16, 0]
+    if SpeakSapi.speak_bind(speak_method(stream, 17), stream, path.view_of(), 3, wave_format_ex, pcm, 0) < 0 { return false }
+    let ok = speak_sapi_voice(text, stream)
+    if SpeakSapi.speak_close(speak_method(stream, 18), stream) < 0 || !ok { return false }
+    speak_is_wave(tmp.to_str_lossy())
+}

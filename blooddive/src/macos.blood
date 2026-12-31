@@ -1,0 +1,299 @@
+namespace dive
+
+@repr(C)
+@derive(Copy)
+pub struct MacPoint {
+    x: f64
+    y: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MacRect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MacRange {
+    start: i64
+    length: i64
+}
+
+pub extern service MacDesktop {
+    @target(os = "macos")
+    fn can_capture() -> bool = "CGPreflightScreenCaptureAccess";
+    @target(os = "macos")
+    fn trusted() -> bool = "AXIsProcessTrusted";
+    @target(os = "macos")
+    fn system() -> u64 = "AXUIElementCreateSystemWide";
+    @target(os = "macos")
+    fn attribute(element: u64, name: u64, mut value: u64) -> i32 = "AXUIElementCopyAttributeValue";
+    @target(os = "macos")
+    fn pid(element: u64, mut pid: i32) -> i32 = "AXUIElementGetPid";
+    @target(os = "macos")
+    fn hit(element: u64, x: f32, y: f32, mut found: u64) -> i32 = "AXUIElementCopyElementAtPosition";
+    @target(os = "macos")
+    fn value_type() -> u64 = "AXValueGetTypeID";
+    @target(os = "macos")
+    fn pair(value: u64, kind: u32, mut point: MacPoint) -> bool = "AXValueGetValue";
+    @target(os = "macos")
+    fn release(value: u64) = "CFRelease";
+    @target(os = "macos")
+    fn equal(a: u64, b: u64) -> bool = "CFEqual";
+    @target(os = "macos")
+    fn type_id(value: u64) -> u64 = "CFGetTypeID";
+    @target(os = "macos")
+    fn string_type() -> u64 = "CFStringGetTypeID";
+    @target(os = "macos")
+    fn string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os = "macos")
+    fn length(text: u64) -> i64 = "CFStringGetLength";
+    @target(os = "macos")
+    fn utf8(text: u64, move range: MacRange, encoding: u32, loss: u8, external: bool, @ptr mut bytes: [u8], capacity: i64, mut used: i64) -> i64 = "CFStringGetBytes";
+    @target(os = "macos")
+    fn count(list: u64) -> i64 = "CFArrayGetCount";
+    @target(os = "macos")
+    fn item(list: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex";
+    @target(os = "macos")
+    fn lookup(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    @target(os = "macos")
+    fn number(value: u64, kind: i64, mut result: i64) -> bool = "CFNumberGetValue";
+    @target(os = "macos")
+    fn windows(options: u32, relative: u32) -> u64 = "CGWindowListCopyWindowInfo";
+    @target(os = "macos")
+    fn bounds(dict: u64, mut rect: MacRect) -> bool = "CGRectMakeWithDictionaryRepresentation";
+    @target(os = "macos")
+    fn can_post() -> bool = "CGPreflightPostEventAccess";
+    @target(os = "macos")
+    fn mouse(source: u64, kind: u32, move point: MacPoint, button: u32) -> u64 = "CGEventCreateMouseEvent";
+    @target(os = "macos")
+    fn scroll(source: u64, units: u32, count: u32, vertical: i32, horizontal: i32, depth: i32) -> u64 = "CGEventCreateScrollWheelEvent2";
+    @target(os = "macos")
+    fn locate(event: u64, move point: MacPoint) = "CGEventSetLocation";
+    @target(os = "macos")
+    fn post(pid: i32, event: u64) = "CGEventPostToPid";
+}
+
+priv const MAC_UTF8: u32 = 0x08000100
+
+priv fn mac_attribute(element: u64, name: std.ffi.CStr) -> u64 needs { MacDesktop } {
+    let key = MacDesktop.string(0, name, MAC_UTF8)
+    if key == 0 { return 0 }
+    defer MacDesktop.release(key)
+    let result: u64 = 0
+    if MacDesktop.attribute(element, key, mut result) != 0 { return 0 }
+    result
+}
+
+priv fn mac_text(element: u64, key: std.ffi.CStr) -> Option<str> needs { MacDesktop } {
+    let text = mac_attribute(element, key)
+    if text == 0 { return .None }
+    defer MacDesktop.release(text)
+    if MacDesktop.type_id(text) != MacDesktop.string_type() { return .None }
+    let length = MacDesktop.length(text)
+    if length < 0 || length > 4096 { return .None }
+    let bytes: [u8; 4096] = [0; 4096]
+    let used: i64 = 0
+    let range = MacRange { start: 0, length }
+    if MacDesktop.utf8(text, range, MAC_UTF8, 0, false, mut bytes, 4096, mut used) != length { return .None }
+    .Some(std.text.from_utf8_lossy(bytes[0..used.to_u64()]))
+}
+
+priv fn mac_pair(window: u64, name: std.ffi.CStr, kind: u32) -> Option<MacPoint> needs { MacDesktop } {
+    let value = mac_attribute(window, name)
+    if value == 0 { return .None }
+    defer MacDesktop.release(value)
+    let point = MacPoint { x: 0.0, y: 0.0 }
+    if MacDesktop.type_id(value) != MacDesktop.value_type() || !MacDesktop.pair(value, kind, mut point) { return .None }
+    .Some(point)
+}
+
+priv fn mac_number(dict: u64, key: u64) -> i64 needs { MacDesktop } {
+    let number = MacDesktop.lookup(dict, key)
+    let result: i64 = 0
+    if number == 0 || !MacDesktop.number(number, 4, mut result) { return -1 }
+    result
+}
+
+priv fn mac_same_bounds(rect: MacRect, origin: MacPoint, size: MacPoint) -> bool {
+    rect.x == origin.x && rect.y == origin.y && rect.width == size.x && rect.height == size.y
+}
+
+priv fn mac_window_id(pid: i32, origin: MacPoint, size: MacPoint) -> u64 needs { MacDesktop } {
+    let list = MacDesktop.windows(17, 0)
+    if list == 0 { return 0 }
+    defer MacDesktop.release(list)
+    let owner = MacDesktop.string(0, c"kCGWindowOwnerPID", MAC_UTF8)
+    if owner == 0 { return 0 }
+    defer MacDesktop.release(owner)
+    let bounds = MacDesktop.string(0, c"kCGWindowBounds", MAC_UTF8)
+    if bounds == 0 { return 0 }
+    defer MacDesktop.release(bounds)
+    let number = MacDesktop.string(0, c"kCGWindowNumber", MAC_UTF8)
+    if number == 0 { return 0 }
+    defer MacDesktop.release(number)
+    let count = MacDesktop.count(list)
+    let i: i64 = 0
+    let id: u64 = 0
+    while i < count {
+        let entry = MacDesktop.item(list, i)
+        i += 1
+        if entry == 0 || mac_number(entry, owner) != pid.to_i64() { continue }
+        let value = MacDesktop.lookup(entry, bounds)
+        let rect = MacRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        if value == 0 || !MacDesktop.bounds(value, mut rect) || !mac_same_bounds(rect, origin, size) { continue }
+        let candidate = mac_number(entry, number)
+        if id != 0 || candidate <= 0 { return 0 }
+        id = candidate.to_u64()
+    }
+    id
+}
+
+priv struct MacFocus {
+    window: NativeWindow
+    origin: MacPoint
+}
+
+priv fn mac_focus() -> Option<MacFocus> needs { MacDesktop } {
+    if !MacDesktop.trusted() { return .None }
+    let system = MacDesktop.system()
+    if system == 0 { return .None }
+    defer MacDesktop.release(system)
+    let app = mac_attribute(system, c"AXFocusedApplication")
+    if app == 0 { return .None }
+    defer MacDesktop.release(app)
+    let window = mac_attribute(app, c"AXFocusedWindow")
+    if window == 0 { return .None }
+    defer MacDesktop.release(window)
+    let pid: i32 = 0
+    if MacDesktop.pid(window, mut pid) != 0 || pid <= 0 { return .None }
+    let .Some(class_name) = mac_text(app, c"AXTitle") else { return .None }
+    let .Some(title) = mac_text(window, c"AXTitle") else { return .None }
+    let .Some(origin) = mac_pair(window, c"AXPosition", 1) else { return .None }
+    let .Some(size) = mac_pair(window, c"AXSize", 2) else { return .None }
+    if !(size.x >= 1.0 && size.y >= 1.0 && size.x <= 1000000.0 && size.y <= 1000000.0) { return .None }
+    let id = mac_window_id(pid, origin, size)
+    if id == 0 { return .None }
+    .Some(MacFocus {
+        origin,
+        window: NativeWindow { id, pid: pid.to_u64(), title, class_name, width: size.x.to_u64(), height: size.y.to_u64() }
+    })
+}
+
+pub fn mac_foreground() -> Option<NativeWindow> needs { MacDesktop } {
+    let .Some(focus) = mac_focus() else { return .None }
+    .Some(focus.window)
+}
+
+priv fn mac_capture(w: NativeWindow, path: str) -> str needs { MacDesktop, std.sys.Host } {
+    if !std.path.is_abs(path) || !path.ends_with(".png") { return "Expected an absolute PNG path" }
+    if !MacDesktop.can_capture() { return "Screen Recording permission required" }
+    let file = std.sys.AtomicFile.create(path, 384) ?? return "Cannot create image"
+    let tmp = file.temp_path().to_str_lossy()
+    let cmd = std.sys.command("/usr/sbin/screencapture")
+    cmd.args = ["-x", "-o", "-t", "png", "-l", "${w.id}", tmp.clone()]
+    std.sys.timeout(mut cmd, 10000000000)
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let fresh = mac_foreground()
+    if result.is_some() && fresh is .Some(current) && same_window(w, current) {
+        let data = try std.sys.Fs.read_regular_bounded_nofollow(tmp, 67108864)
+        if data is .Ok(image) && image.len() > 33 {
+            let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+            if image.view_of()[0..8] == signature[0..8] {
+                file.commit() ?? return "Cannot publish image"
+                return ""
+            }
+        }
+    }
+    file.abort()
+    "Capture unavailable or focused window changed"
+}
+
+priv fn mac_hit_focused(point: MacPoint, pid: i32, focus: MacFocus) -> bool needs { MacDesktop } {
+    let system = MacDesktop.system()
+    if system == 0 { return false }
+    defer MacDesktop.release(system)
+    let found: u64 = 0
+    if MacDesktop.hit(system, point.x.to_f32(), point.y.to_f32(), mut found) != 0 || found == 0 { return false }
+    defer MacDesktop.release(found)
+    let owner: i32 = 0
+    if MacDesktop.pid(found, mut owner) != 0 || owner != pid { return false }
+    let app = mac_attribute(system, c"AXFocusedApplication")
+    if app == 0 { return false }
+    defer MacDesktop.release(app)
+    let window = mac_attribute(app, c"AXFocusedWindow")
+    if window == 0 { return false }
+    defer MacDesktop.release(window)
+    if !MacDesktop.equal(found, window) {
+        let parent = mac_attribute(found, c"AXWindow")
+        if parent == 0 { return false }
+        defer MacDesktop.release(parent)
+        if !MacDesktop.equal(parent, window) { return false }
+    }
+    if privacy_sensitive(mac_text(found, c"AXSubrole") ?? "", "", false) { return false }
+    let .Some(title) = mac_text(window, c"AXTitle") else { return false }
+    let .Some(origin) = mac_pair(window, c"AXPosition", 1) else { return false }
+    let .Some(size) = mac_pair(window, c"AXSize", 2) else { return false }
+    title == focus.window.title && origin.x == focus.origin.x && origin.y == focus.origin.y &&
+        size.x == focus.window.width.to_f64() && size.y == focus.window.height.to_f64() &&
+        mac_window_id(pid, origin, size) == focus.window.id
+}
+
+priv fn mac_validate(window: NativeWindow, id: u64, x: u64, y: u64) -> str {
+    if privacy_excluded(window.title, window.class_name, [], []) { return "excluded window" }
+    if id == 0 || id != window.id { return "focus mismatch" }
+    if x >= window.width || y >= window.height { return "outside window" }
+    ""
+}
+
+pub fn mac_pointer(id: u64, kind: str, x: u64, y: u64) -> str needs { MacDesktop } {
+    if kind != "click" && kind != "scroll-up" && kind != "scroll-down" { return "invalid action" }
+    if !MacDesktop.trusted() || !MacDesktop.can_post() { return "macOS Accessibility permission required" }
+    let .Some(focus) = mac_focus() else { return "no focus" }
+    let error = mac_validate(focus.window, id, x, y)
+    if !error.is_empty() { return error }
+    let pid = focus.window.pid.to_i32()
+    let point = MacPoint { x: focus.origin.x + x.to_f64(), y: focus.origin.y + y.to_f64() }
+    if kind == "click" {
+        let down = MacDesktop.mouse(0, 1, point, 0)
+        if down == 0 { return "mouse event unavailable" }
+        defer MacDesktop.release(down)
+        let up = MacDesktop.mouse(0, 2, point, 0)
+        if up == 0 { return "mouse event unavailable" }
+        defer MacDesktop.release(up)
+        if !mac_hit_focused(point, pid, focus) { return "focus mismatch" }
+        MacDesktop.post(pid, down)
+        MacDesktop.post(pid, up)
+    } else {
+        let event = MacDesktop.scroll(0, 1, 1, if kind == "scroll-up" { 1 } else { -1 }, 0, 0)
+        if event == 0 { return "scroll event unavailable" }
+        defer MacDesktop.release(event)
+        MacDesktop.locate(event, point)
+        if !mac_hit_focused(point, pid, focus) { return "focus mismatch" }
+        MacDesktop.post(pid, event)
+    }
+    "sent"
+}
+
+test "macOS window matching includes signed origin and both dimensions" {
+    let rect = MacRect { x: -80.0, y: 12.0, width: 500.0, height: 300.0 }
+    let point = MacPoint { x: -80.0, y: 12.0 }
+    let size = MacPoint { x: 500.0, y: 300.0 }
+    assert mac_same_bounds(rect, point, size)
+    assert !mac_same_bounds(rect, MacPoint { x: 80.0, y: 12.0 }, size)
+    assert !mac_same_bounds(rect, point, MacPoint { x: 500.0, y: 301.0 })
+}
+
+test "macOS pointer validation rejects stale private and outside targets" {
+    let window = NativeWindow { id: 82, pid: 31, title: "Notes", class_name: "Editor", width: 100, height: 80 }
+    assert mac_validate(window, 82, 99, 79) == ""
+    assert mac_validate(window, 31, 0, 0) == "focus mismatch"
+    assert mac_validate(window, 82, 100, 0) == "outside window"
+    assert mac_validate(window, 82, 0, 80) == "outside window"
+    window.title = "Private Window"
+    assert mac_validate(window, 82, 0, 0) == "excluded window"
+}

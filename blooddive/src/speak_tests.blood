@@ -1,17 +1,21 @@
 namespace dive
 
 test "speech rejects empty text and relative output before starting a process" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Unsafe, SpeakSapi } {
         assert speak_wav(" \n\t", "/tmp/silent.wav") == "Nothing to speak"
+        assert speak_wav("before\0after", "/tmp/silent.wav") == "Speech text cannot contain NUL"
         assert speak_wav("Synthetic sample", "relative.wav") == "Use an absolute WAV output path"
     }
 }
 
 test "speech renders synthetic stdin or reports a missing local engine" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Unsafe, SpeakSapi } {
         let scratch = std.sys.AtomicFile.create("${std.sys.temp_dir()}/dive speech.wav", 0o600)?
-        let path = scratch.temp_path().to_str_lossy()
-        defer { scratch.abort() }
+        let (tmp, fd) = scratch.into_parts()
+        std.sys.Fs.close_quiet(move fd)
+        let path = tmp.to_str_lossy()
+        defer { assert speak_cleanup(tmp, "") == "" }
+        assert !speak_is_wave(path)
         let result = speak_wav("--help\nA synthetic speech sample.", path)
         let wav = std.sys.Fs.read(path)?
         if speak_engine().is_some() {

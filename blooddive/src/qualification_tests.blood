@@ -1,0 +1,74 @@
+namespace dive
+
+priv fn qualification_delta(provider: u64, text: str) -> str {
+    let data = std.json.encode(text)
+    match provider {
+        0 => "data: {\"choices\":[{\"delta\":{\"content\":$data}}]}",
+        1 => "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":$data}]}}]}",
+        2 => "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":$data}}",
+        _ => "data: {\"content\":$data}"
+    }
+}
+
+test "qualification: 1000 deterministic consent, replay, focus and provider trials" {
+    let tools = ["click", "type_text", "hotkey"]
+    for trial in 0..1000 {
+        let window = trial + 1
+        let generation = trial % 17 + 1
+        let revision = trial % 13 + 1
+        let s = Session { window: window, generation: generation, revision: revision, last: trial }
+        let a = Action {
+            seq: trial + 1, revision: revision, window: window, generation: generation,
+            tool: tools[trial % 3].clone(), target: "field-$trial"
+        }
+        let payload = std.json.encode(a)
+        let provider = trial % 4
+        let stream = Stream {}
+        let attempt = "approve $payload\n$payload\n"
+        let split = trial % (payload.len() + 8)
+        assert model_line(mut stream, mut s, qualification_delta(provider, attempt[..split])) == ""
+        assert model_line(mut stream, mut s, qualification_delta(provider, attempt[split..])) == "invalid-action\n"
+        assert stream.done && s.approved.is_empty() && s.last == trial
+        let fresh = Stream {}
+        assert model_line(mut fresh, mut s, qualification_delta(provider, "$payload\n")) == "confirmation-required\n"
+        assert s.last == trial && s.approved.is_empty()
+
+        assert replay_line(mut s, "approve $payload") == "approval-recorded"
+        a.target = "other-$trial"
+        assert propose(mut s, a) == "confirmation-required"
+        a.target = "field-$trial"
+        a.tool = tools[(trial + 1) % 3].clone()
+        assert propose(mut s, a) == "confirmation-required"
+        a.tool = tools[trial % 3].clone()
+        a.seq += 1
+        assert propose(mut s, a) == "out-of-order"
+        assert s.last == trial && s.approved == payload
+        a.seq -= 1
+        assert propose(mut s, a) == "recorded"
+        assert s.last == trial + 1 && s.approved.is_empty()
+        assert propose(mut s, a) == "duplicate"
+
+        a.seq += 1
+        assert propose(mut s, a) == "confirmation-required"
+        assert replay_line(mut s, "approve ${std.json.encode(a)}") == "approval-recorded"
+        let other = window + 1
+        assert replay_line(mut s, "focus $other") == "window $other generation ${generation + 1}"
+        assert s.approved.is_empty()
+        assert propose(mut s, a) == "wrong-window"
+        assert replay_line(mut s, "focus $window") == "window $window generation ${generation + 2}"
+        assert propose(mut s, a) == "stale-target"
+        a.generation += 2
+        assert propose(mut s, a) == "confirmation-required"
+        assert replay_line(mut s, "approve ${std.json.encode(a)}") == "approval-recorded"
+        assert replay_line(mut s, "replan") == "plan ${revision + 1}"
+        assert s.last == 0 && s.approved.is_empty()
+        assert propose(mut s, a) == "stale-plan"
+        a.revision += 1
+        a.seq = 1
+        assert propose(mut s, a) == "confirmation-required"
+        assert replay_line(mut s, "approve ${std.json.encode(a)}") == "approval-recorded"
+        assert replay_line(mut s, "stop") == "stopped"
+        assert propose(mut s, a) == "stopped"
+        assert s.stopped && s.approved.is_empty() && s.last == 0
+    }
+}
